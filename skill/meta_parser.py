@@ -149,6 +149,7 @@ class AxisSpec:
     explicit_limits: bool = False
     unit: str = ""
     pixel_ticks: list[tuple[float, float]] = field(default_factory=list)  # optional (pixel, value) hints
+    is_categorical: bool = False
 
 
 @dataclass
@@ -158,6 +159,7 @@ class SeriesSpec:
     color_hex: str
     color_raw: str
     is_named_color: bool = False
+    color_omitted: bool = False
     chart_type: str = "line"  # "line" | "bar"
     linestyle: str = "solid"
 
@@ -403,29 +405,66 @@ def _parse_axis(raw: dict[str, Any], axis_char: str) -> AxisSpec:
     ).strip()
     unit = str(get_ax(("unit", "units", "单位"), ("unit",), "") or "").strip()
 
-    # Ticks
-    raw_ticks = get_ax(("ticks", "tick_values", "major_ticks", "values", "刻度", "坐标刻度"), ("ticks", "tick_values"), [])
-    raw_tick_labels = get_ax(("tick_labels", "ticklabels", "labels", "刻度标签"), ("tick_labels",), [])
+    # Ticks (numeric or categorical string labels)
+    raw_ticks = get_ax(
+        ("ticks", "tick_values", "major_ticks", "values", "categories", "刻度", "坐标刻度", "类别"),
+        ("ticks", "tick_values", "categories"),
+        [],
+    )
+    raw_tick_labels = get_ax(
+        ("tick_labels", "ticklabels", "labels", "category_labels", "刻度标签", "类别标签"),
+        ("tick_labels", "labels", "categories"),
+        [],
+    )
 
     ticks: list[float] = []
     tick_labels: list[str] = []
     pixel_ticks: list[tuple[float, float]] = []
+    is_categorical = False
 
-    if isinstance(raw_ticks, list):
-        for idx, item in enumerate(raw_ticks):
-            num = parse_numeric_token(item)
-            if num is not None:
-                ticks.append(num)
+    if isinstance(raw_ticks, list) and len(raw_ticks) > 0:
+        parsed_nums = [parse_numeric_token(item) for item in raw_ticks]
+        non_numeric_count = sum(1 for n in parsed_nums if n is None)
+        if non_numeric_count > 0:
+            # Categorical string ticks (e.g. ["Ctrl", "Low", "Mid", "High"])
+            is_categorical = True
+            for idx, item in enumerate(raw_ticks):
+                ticks.append(float(idx))
                 if isinstance(raw_tick_labels, list) and idx < len(raw_tick_labels):
                     tick_labels.append(str(raw_tick_labels[idx]))
                 elif isinstance(item, dict) and "label" in item:
                     tick_labels.append(str(item["label"]))
+                else:
+                    tick_labels.append(str(item))
+                if isinstance(item, dict):
+                    px = _first_present(item, ("pixel", "px", "pos", "position", ax_lower))
+                    if px is not None and parse_numeric_token(px) is not None:
+                        pixel_ticks.append((float(parse_numeric_token(px)), float(idx)))
+        else:
+            for idx, (item, num) in enumerate(zip(raw_ticks, parsed_nums)):
+                assert num is not None
+                ticks.append(num)
+                if isinstance(raw_tick_labels, list) and idx < len(raw_tick_labels):
+                    lbl = str(raw_tick_labels[idx])
+                    tick_labels.append(lbl)
+                    if parse_numeric_token(lbl) is None and lbl.strip():
+                        is_categorical = True
+                elif isinstance(item, dict) and "label" in item:
+                    lbl = str(item["label"])
+                    tick_labels.append(lbl)
+                    if parse_numeric_token(lbl) is None and lbl.strip():
+                        is_categorical = True
                 else:
                     tick_labels.append(str(item) if not isinstance(item, dict) else f"{num:g}")
                 if isinstance(item, dict):
                     px = _first_present(item, ("pixel", "px", "pos", "position", ax_lower))
                     if px is not None and parse_numeric_token(px) is not None:
                         pixel_ticks.append((float(parse_numeric_token(px)), num))
+    elif isinstance(raw_tick_labels, list) and len(raw_tick_labels) > 0:
+        is_categorical = True
+        for idx, lbl in enumerate(raw_tick_labels):
+            ticks.append(float(idx))
+            tick_labels.append(str(lbl))
 
     # Mode
     raw_mode = get_ax(
@@ -497,6 +536,7 @@ def _parse_axis(raw: dict[str, Any], axis_char: str) -> AxisSpec:
         explicit_limits=explicit_limits,
         unit=unit,
         pixel_ticks=pixel_ticks,
+        is_categorical=is_categorical,
     )
 
 
@@ -530,18 +570,19 @@ def _parse_series(raw: dict[str, Any], default_chart_type: str) -> list[SeriesSp
         raw_series = items
 
     if not isinstance(raw_series, list):
-        return specs
+        raw_series = []
 
     for idx, item in enumerate(raw_series):
         if isinstance(item, str):
-            rgb, hx, is_named = parse_color(default_palette[idx % len(default_palette)])
+            rgb, hx, _ = parse_color(default_palette[idx % len(default_palette)])
             specs.append(
                 SeriesSpec(
                     name=item,
                     color_rgb=rgb,
                     color_hex=hx,
-                    color_raw=hx,
-                    is_named_color=is_named,
+                    color_raw="",
+                    is_named_color=True,
+                    color_omitted=True,
                     chart_type=default_chart_type,
                 )
             )
@@ -555,9 +596,16 @@ def _parse_series(raw: dict[str, Any], default_chart_type: str) -> list[SeriesSp
         color_raw_val = _first_present(
             item,
             ("color", "hex", "rgb", "colour", "stroke", "fill", "line_color", "bar_color", "颜色"),
-            default_palette[idx % len(default_palette)],
+            None,
         )
-        rgb, hx, is_named = parse_color(color_raw_val)
+        color_omitted = color_raw_val is None or (isinstance(color_raw_val, str) and not color_raw_val.strip())
+        if color_omitted:
+            rgb, hx, _ = parse_color(default_palette[idx % len(default_palette)])
+            is_named = True
+            color_raw_str = ""
+        else:
+            rgb, hx, is_named = parse_color(color_raw_val)
+            color_raw_str = str(color_raw_val)
         s_type_raw = _first_present(
             item,
             ("type", "chart_type", "kind", "plot_type", "geom", "类型", "图表类型"),
@@ -570,10 +618,25 @@ def _parse_series(raw: dict[str, Any], default_chart_type: str) -> list[SeriesSp
                 name=name,
                 color_rgb=rgb,
                 color_hex=hx,
-                color_raw=str(color_raw_val),
+                color_raw=color_raw_str,
                 is_named_color=is_named,
+                color_omitted=color_omitted,
                 chart_type=s_type,
                 linestyle=linestyle,
+            )
+        )
+
+    if not specs:
+        rgb, hx, _ = parse_color(default_palette[0])
+        specs.append(
+            SeriesSpec(
+                name="series_1",
+                color_rgb=rgb,
+                color_hex=hx,
+                color_raw="",
+                is_named_color=True,
+                color_omitted=True,
+                chart_type=default_chart_type,
             )
         )
     return specs

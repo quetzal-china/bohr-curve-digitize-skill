@@ -17,10 +17,123 @@ from dataclasses import dataclass, field
 import math
 from typing import Any
 
-import cv2
 import numpy as np
 
+try:
+    from scipy import ndimage as _ndi
+except ImportError:  # pragma: no cover - pure-numpy fallback if scipy unavailable
+    _ndi = None
+
 from meta_parser import AxisSpec, PlotMeta
+
+
+def _rgb_to_gray(rgb: np.ndarray) -> np.ndarray:
+    """Convert RGB image [H, W, 3] to float32 luminance matching Rec.601 / OpenCV RGB2GRAY."""
+    f = rgb.astype(np.float32)
+    return 0.299 * f[:, :, 0] + 0.587 * f[:, :, 1] + 0.114 * f[:, :, 2]
+
+
+def _binary_dilate_np(mask: np.ndarray, kh: int, kw: int) -> np.ndarray:
+    """Pure-numpy separable rectangular binary dilation."""
+    out = mask.astype(bool, copy=True)
+    ph = kh // 2
+    pw = kw // 2
+    if ph > 0:
+        padded = np.pad(out, ((ph, ph), (0, 0)), mode="constant", constant_values=False)
+        acc = np.zeros_like(out)
+        for dy in range(kh):
+            acc |= padded[dy : dy + out.shape[0], :]
+        out = acc
+    if pw > 0:
+        padded = np.pad(out, ((0, 0), (pw, pw)), mode="constant", constant_values=False)
+        acc = np.zeros_like(out)
+        for dx in range(kw):
+            acc |= padded[:, dx : dx + out.shape[1]]
+        out = acc
+    return out
+
+
+def _binary_erode_np(mask: np.ndarray, kh: int, kw: int) -> np.ndarray:
+    """Pure-numpy separable rectangular binary erosion."""
+    return ~_binary_dilate_np(~mask.astype(bool), kh, kw)
+
+
+def _binary_dilate(mask: np.ndarray, kh: int, kw: int) -> np.ndarray:
+    b = mask.astype(bool)
+    if _ndi is not None:
+        return _ndi.binary_dilation(b, structure=np.ones((kh, kw), dtype=bool))
+    return _binary_dilate_np(b, kh, kw)
+
+
+def _binary_close(mask: np.ndarray, kh: int, kw: int) -> np.ndarray:
+    b = mask.astype(bool)
+    if _ndi is not None:
+        return _ndi.binary_closing(b, structure=np.ones((kh, kw), dtype=bool))
+    return _binary_erode_np(_binary_dilate_np(b, kh, kw), kh, kw)
+
+
+def _connected_components_stats(
+    binary_mask: np.ndarray,
+    connectivity: int = 8,
+) -> tuple[int, np.ndarray, list[tuple[int, int, int, int, int]]]:
+    """
+    Label connected components in a 2D boolean/uint8 mask without OpenCV.
+    Returns (num_labels_incl_bg, labeled_array, stats_list) where stats_list[i] = (x, y, w, h, area).
+    """
+    b = binary_mask.astype(bool)
+    if not b.any():
+        return 1, np.zeros(b.shape, dtype=np.int32), [(0, 0, b.shape[1], b.shape[0], b.size)]
+
+    if _ndi is not None:
+        struct = np.ones((3, 3), dtype=int) if connectivity == 8 else np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=int)
+        labeled, n_fg = _ndi.label(b, structure=struct)
+        counts = np.bincount(labeled.ravel())
+        slices = _ndi.find_objects(labeled)
+        stats: list[tuple[int, int, int, int, int]] = [(0, 0, b.shape[1], b.shape[0], int(counts[0]))]
+        for idx, sl in enumerate(slices, start=1):
+            if sl is None:
+                stats.append((0, 0, 0, 0, 0))
+            else:
+                sy, sx = sl
+                stats.append((int(sx.start), int(sy.start), int(sx.stop - sx.start), int(sy.stop - sy.start), int(counts[idx])))
+        return int(n_fg + 1), labeled, stats
+
+    # Pure-Python/NumPy BFS fallback when scipy is unavailable
+    h, w = b.shape
+    labeled = np.zeros((h, w), dtype=np.int32)
+    stats = [(0, 0, w, h, int((~b).sum()))]
+    nbrs = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    if connectivity == 8:
+        nbrs += [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+    cur_lbl = 0
+    ys_fg, xs_fg = np.nonzero(b)
+    for y0, x0 in zip(ys_fg.tolist(), xs_fg.tolist()):
+        if labeled[y0, x0] != 0:
+            continue
+        cur_lbl += 1
+        stack = [(y0, x0)]
+        labeled[y0, x0] = cur_lbl
+        min_x = max_x = x0
+        min_y = max_y = y0
+        area = 0
+        while stack:
+            cy, cx = stack.pop()
+            area += 1
+            if cx < min_x:
+                min_x = cx
+            if cx > max_x:
+                max_x = cx
+            if cy < min_y:
+                min_y = cy
+            if cy > max_y:
+                max_y = cy
+            for dy, dx in nbrs:
+                ny, nx = cy + dy, cx + dx
+                if 0 <= ny < h and 0 <= nx < w and b[ny, nx] and labeled[ny, nx] == 0:
+                    labeled[ny, nx] = cur_lbl
+                    stack.append((ny, nx))
+        stats.append((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1, area))
+    return cur_lbl + 1, labeled, stats
 
 
 @dataclass
@@ -84,7 +197,8 @@ class AxisCalibration:
                 u = math.log10(max(float(val), 1e-300))
         else:
             u = val
-        px = (u - self.intercept) / self.slope
+        denom = self.slope if abs(self.slope) > 1e-15 else 1e-15
+        px = (u - self.intercept) / denom
         return px if isinstance(px, np.ndarray) else float(px)
 
     def as_dict(self) -> dict[str, Any]:
@@ -193,7 +307,7 @@ def detect_plot_box(rgb: np.ndarray, hint: tuple[float, float, float, float] | N
         if 0 <= xl < xr <= w and 0 <= yt < yb <= h:
             return PlotBox(xl, xr, yt, yb, True, True, method="meta_hint")
 
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gray = _rgb_to_gray(rgb)
     # Neutrality mask: spines are near-achromatic (low saturation / channel spread)
     rgb_f = rgb.astype(np.float32)
     chroma = rgb_f.max(axis=2) - rgb_f.min(axis=2)
@@ -328,17 +442,21 @@ def detect_plot_box(rgb: np.ndarray, hint: tuple[float, float, float, float] | N
     # Fallback: tinted panel background detection (e.g. seaborn / ggplot2 without spines)
     bg_rgb = np.array(_estimate_background_rgb(rgb), dtype=np.float32)
     diff = np.linalg.norm(rgb_f - bg_rgb[None, None, :], axis=2)
-    panel_mask = ((diff >= 8.0) & (diff <= 60.0) & (chroma <= 25.0)).astype(np.uint8)
-    num_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(panel_mask)
+    panel_mask = (diff >= 8.0) & (diff <= 60.0) & (chroma <= 25.0)
+    num_lbl, _, stats = _connected_components_stats(panel_mask, connectivity=8)
     if num_lbl > 1:
-        areas = stats[1:, cv2.CC_STAT_AREA]
-        idx = int(np.argmax(areas)) + 1
-        if stats[idx, cv2.CC_STAT_AREA] >= 0.25 * w * h:
-            x0 = float(stats[idx, cv2.CC_STAT_LEFT])
-            y0 = float(stats[idx, cv2.CC_STAT_TOP])
-            x1 = x0 + float(stats[idx, cv2.CC_STAT_WIDTH]) - 1.0
-            y1 = y0 + float(stats[idx, cv2.CC_STAT_HEIGHT]) - 1.0
-            return PlotBox(x0, x1, y0, y1, False, False, method="tinted_panel_fallback")
+        best_idx = max(range(1, num_lbl), key=lambda i: stats[i][4])
+        px0, py0, pw, ph, area = stats[best_idx]
+        if area >= 0.25 * w * h:
+            return PlotBox(
+                float(px0),
+                float(px0 + pw - 1),
+                float(py0),
+                float(py0 + ph - 1),
+                False,
+                False,
+                method="tinted_panel_fallback",
+            )
 
     # Last-resort margin fallback
     return PlotBox(
@@ -371,7 +489,7 @@ def detect_legend_boxes(
 
     roi = rgb[yt:yb, xl:xr]
     rh, rw = roi.shape[:2]
-    gray = cv2.cvtColor(roi, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gray = _rgb_to_gray(roi)
     bg_lum = float(np.percentile(gray, 92))
     darkness = np.maximum(0.0, bg_lum - gray)
     chroma = roi.astype(np.float32).max(axis=2) - roi.astype(np.float32).min(axis=2)
@@ -379,40 +497,49 @@ def detect_legend_boxes(
     boxes: list[tuple[int, int, int, int]] = []
 
     # Precompute small text-glyph mask once (used to distinguish real legend boxes from empty/curve grid cells)
-    dark_text = ((darkness >= 70.0) & (chroma <= 35.0)).astype(np.uint8)
-    n_cc, cc_lbl, cc_stats, _ = cv2.connectedComponentsWithStats(dark_text)
-    glyph_mask = np.zeros_like(dark_text)
+    dark_text = (darkness >= 70.0) & (chroma <= 35.0)
+    n_cc, cc_lbl, cc_stats = _connected_components_stats(dark_text, connectivity=8)
+    glyph_mask = np.zeros(dark_text.shape, dtype=bool)
     glyph_centers: list[tuple[int, int]] = []
     for i in range(1, n_cc):
-        cw = cc_stats[i, cv2.CC_STAT_WIDTH]
-        ch = cc_stats[i, cv2.CC_STAT_HEIGHT]
-        ca = cc_stats[i, cv2.CC_STAT_AREA]
+        cx, cy, cw, ch, ca = cc_stats[i]
         if 2 <= cw <= 24 and 5 <= ch <= 24 and 4 <= ca <= 260:
-            glyph_mask[cc_lbl == i] = 1
-            gx = int(cc_stats[i, cv2.CC_STAT_LEFT] + cw // 2)
-            gy = int(cc_stats[i, cv2.CC_STAT_TOP] + ch // 2)
-            glyph_centers.append((gx, gy))
+            glyph_mask[cc_lbl == i] = True
+            glyph_centers.append((int(cx + cw // 2), int(cy + ch // 2)))
 
     # 1) Framed legend box detection via neutral rectangular borders inside plot ROI
-    border_mask = ((darkness >= 18.0) & (chroma <= 30.0)).astype(np.uint8) * 255
+    border_mask = (darkness >= 18.0) & (chroma <= 30.0)
     # Close small 1-2px gaps in rounded legend borders
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    closed = cv2.morphologyEx(border_mask, cv2.MORPH_CLOSE, kernel)
-    # Use RETR_LIST so interior legend frames remain detectable even if touched by a gridline/curve
-    contours, _ = cv2.findContours(closed, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    closed = _binary_close(border_mask, 3, 3)
 
-    for cnt in contours:
-        x, y, bw, bh = cv2.boundingRect(cnt)
+    # Gather candidate bounding rects from BOTH foreground border components AND enclosed background holes
+    # (equivalent to OpenCV RETR_LIST so legend frames touched by gridlines/curves remain detectable).
+    cand_rects: list[tuple[int, int, int, int]] = []
+    n_fg, _, fg_stats = _connected_components_stats(closed, connectivity=8)
+    for i in range(1, n_fg):
+        x, y, bw, bh, _ = fg_stats[i]
+        cand_rects.append((x, y, bw, bh))
+    n_bg, _, bg_stats = _connected_components_stats(~closed, connectivity=4)
+    for i in range(1, n_bg):
+        hx, hy, hbw, hbh, _ = bg_stats[i]
+        # Expand enclosed hole by 1px on each side to include its surrounding border
+        ex = max(0, hx - 1)
+        ey = max(0, hy - 1)
+        ex1 = min(rw, hx + hbw + 1)
+        ey1 = min(rh, hy + hbh + 1)
+        cand_rects.append((ex, ey, ex1 - ex, ey1 - ey))
+
+    for x, y, bw, bh in cand_rects:
         # Legend box size constraints
         if bw < max(45, int(0.08 * rw)) or bw > int(0.55 * rw):
             continue
         if bh < max(18, int(0.05 * rh)) or bh > int(0.45 * rh):
             continue
         # Verify rectangularity: perimeter pixels along all 4 edges of the bounding rect
-        top_edge = border_mask[y : min(rh, y + 3), x : x + bw].max(axis=0) > 0
-        bot_edge = border_mask[max(0, y + bh - 3) : y + bh, x : x + bw].max(axis=0) > 0
-        lft_edge = border_mask[y : y + bh, x : min(rw, x + 3)].max(axis=1) > 0
-        rgt_edge = border_mask[y : y + bh, max(0, x + bw - 3) : x + bw].max(axis=1) > 0
+        top_edge = border_mask[y : min(rh, y + 3), x : x + bw].any(axis=0)
+        bot_edge = border_mask[max(0, y + bh - 3) : y + bh, x : x + bw].any(axis=0)
+        lft_edge = border_mask[y : y + bh, x : min(rw, x + 3)].any(axis=1)
+        rgt_edge = border_mask[y : y + bh, max(0, x + bw - 3) : x + bw].any(axis=1)
 
         edge_cov = (
             float(top_edge.mean())
@@ -457,20 +584,16 @@ def detect_legend_boxes(
         return merged_boxes
 
     # 2) Frameless legend fallback: look near corners for short horizontal swatch + dark text cluster
-    # Dilate horizontally to group glyphs into text lines (words/legend labels)
-    h_kern = cv2.getStructuringElement(cv2.MORPH_RECT, (19, 5))
-    text_lines = cv2.dilate(glyph_mask, h_kern)
-    n_tl, _, tl_stats, _ = cv2.connectedComponentsWithStats(text_lines)
+    # Dilate horizontally (5 rows x 19 cols) to group glyphs into text lines (words/legend labels)
+    text_lines = _binary_dilate(glyph_mask, 5, 19)
+    n_tl, _, tl_stats = _connected_components_stats(text_lines, connectivity=8)
 
     corner_margin_x = int(0.38 * rw)
     corner_margin_y = int(0.35 * rh)
     swatch_lookback = max(68, int(0.11 * rw))
     text_rects = []
     for i in range(1, n_tl):
-        tx = int(tl_stats[i, cv2.CC_STAT_LEFT])
-        ty = int(tl_stats[i, cv2.CC_STAT_TOP])
-        tw = int(tl_stats[i, cv2.CC_STAT_WIDTH])
-        th = int(tl_stats[i, cv2.CC_STAT_HEIGHT])
+        tx, ty, tw, th, _ = tl_stats[i]
         if tw < 24 or th < 7 or th > 38:
             continue
         in_y_edge = (ty < corner_margin_y) or (ty + th > rh - corner_margin_y)
@@ -585,12 +708,14 @@ def _fit_ticks_to_peaks(
     p_high: float,
     mode: str,
     descending_px: bool,
+    is_categorical: bool = False,
 ) -> tuple[float, float, int, float] | None:
     """
     Match expected tick values to detected tick-mark pixel positions using RANSAC-style pair hypothesis.
     Returns (slope, intercept, n_matched, rms_residual_px) for u = slope * px + intercept, or None.
     """
-    if len(tick_vals) < 3 or len(peaks) < 3:
+    min_req = 2 if is_categorical else 3
+    if len(tick_vals) < min_req or len(peaks) < min_req:
         return None
 
     if mode == "log10":
@@ -613,25 +738,27 @@ def _fit_ticks_to_peaks(
     lo_b = min(p_low, p_high) - 3.0
     hi_b = max(p_low, p_high) + 3.0
     peaks_arr = peaks_arr[(peaks_arr >= lo_b) & (peaks_arr <= hi_b)]
-    if len(peaks_arr) < 3:
+    if len(peaks_arr) < min_req:
         return None
 
     # Candidate pairs: match u_vals[0] to a peak near start, and u_vals[-1] to a peak near end
     best: tuple[int, float, float, float] | None = None  # (matched, -rms, slope, intercept)
+    min_span_frac = 0.38 if is_categorical else 0.55
+    max_margin_frac = 0.32 if is_categorical else 0.25
 
     # For X axis (ascending px): u_vals[0] near p_low (left), u_vals[-1] near p_high (right)
     # For Y axis (descending px): u_vals[0] near p_high (bottom), u_vals[-1] near p_low (top)
     for p0 in peaks_arr:
         for p1 in peaks_arr:
             if not descending_px:
-                if p1 <= p0 + 0.55 * box_span:
+                if p1 <= p0 + min_span_frac * box_span:
                     continue
-                if p0 > p_low + 0.25 * box_span or p1 < p_high - 0.25 * box_span:
+                if p0 > p_low + max_margin_frac * box_span or p1 < p_high - max_margin_frac * box_span:
                     continue
             else:
-                if p0 <= p1 + 0.55 * box_span:
+                if p0 <= p1 + min_span_frac * box_span:
                     continue
-                if p0 < p_high - 0.25 * box_span or p1 > p_low + 0.25 * box_span:
+                if p0 < p_high - max_margin_frac * box_span or p1 > p_low + max_margin_frac * box_span:
                     continue
 
             # Hypothesized mapping: px(u) = p0 + (p1 - p0) * (u - u0) / u_span
@@ -640,7 +767,7 @@ def _fit_ticks_to_peaks(
             dists = np.min(np.abs(peaks_arr[:, None] - pred_px[None, :]), axis=0)
             matched_mask = dists <= 2.2
             n_match = int(matched_mask.sum())
-            if n_match < max(3, int(math.ceil(0.8 * n))):
+            if n_match < max(min_req, int(math.ceil(0.8 * n))):
                 continue
 
             # Refine linear fit using matched peaks
@@ -707,8 +834,12 @@ def _calibrate_single_axis(
         return cal
 
     # Case 1: height_ratio mode ALWAYS maps directly against the plot box edges
+    denom = p_end - p_start
+    if abs(denom) < 1e-6:
+        denom = -1.0 if descending_px else 1.0
+
     if mode == "height_ratio":
-        slope = (v_max - v_min) / (p_end - p_start)
+        slope = (v_max - v_min) / denom
         intercept = v_min - slope * p_start
         return AxisCalibration(
             mode="height_ratio",
@@ -720,8 +851,9 @@ def _calibrate_single_axis(
         )
 
     # Case 2: if explicit_limits is False (meta.json only gave ticks), try tick-mark detection first!
-    # This accurately captures matplotlib's default 5% axis padding when outer ticks are inset from box edges.
-    if not axis_spec.explicit_limits and len(axis_spec.ticks) >= 3:
+    # This accurately captures matplotlib's default 5% axis padding and categorical bar inset margins.
+    min_ticks_for_fit = 2 if axis_spec.is_categorical else 3
+    if not axis_spec.explicit_limits and len(axis_spec.ticks) >= min_ticks_for_fit:
         p_low = min(p_start, p_end)
         p_high = max(p_start, p_end)
         fit = _fit_ticks_to_peaks(
@@ -731,6 +863,7 @@ def _calibrate_single_axis(
             p_high=p_high,
             mode=mode,
             descending_px=descending_px,
+            is_categorical=axis_spec.is_categorical,
         )
         if fit is not None:
             slope, intercept, n_match, rms = fit
@@ -749,6 +882,11 @@ def _calibrate_single_axis(
             return cal
 
     # Case 3: explicit limits (or fallback when tick detection isn't conclusive) -> map directly to plot box edges
+    if axis_spec.is_categorical and not axis_spec.explicit_limits and len(axis_spec.ticks) >= 2:
+        # Standard categorical bar-chart padding: half-category margin on both sides
+        v_min = float(axis_spec.ticks[0]) - 0.5
+        v_max = float(axis_spec.ticks[-1]) + 0.5
+
     if mode == "log10":
         u_min = math.log10(max(v_min, 1e-300))
         u_max = math.log10(max(v_max, 1e-300))
@@ -756,7 +894,7 @@ def _calibrate_single_axis(
         u_min = float(v_min)
         u_max = float(v_max)
 
-    slope = (u_max - u_min) / (p_end - p_start)
+    slope = (u_max - u_min) / denom
     intercept = u_min - slope * p_start
     return AxisCalibration(
         mode=mode,
@@ -764,7 +902,11 @@ def _calibrate_single_axis(
         intercept=float(intercept),
         box_min=float(v_min),
         box_max=float(v_max),
-        method="box_explicit_limits" if axis_spec.explicit_limits else "box_tick_bounds",
+        method=(
+            "box_explicit_limits"
+            if axis_spec.explicit_limits
+            else ("categorical_half_pad" if axis_spec.is_categorical else "box_tick_bounds")
+        ),
     )
 
 
@@ -778,7 +920,7 @@ def calibrate_plot(
     plot_box = detect_plot_box(rgb, hint=hint)
     bg_rgb = _estimate_background_rgb(rgb)
 
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gray = _rgb_to_gray(rgb)
     bg_lum = float(np.percentile(gray, 95))
     darkness = np.maximum(0.0, bg_lum - gray)
     chroma = rgb.astype(np.float32).max(axis=2) - rgb.astype(np.float32).min(axis=2)

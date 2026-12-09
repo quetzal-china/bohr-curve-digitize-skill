@@ -78,6 +78,33 @@ def _write_data_csv(series_list: list[ExtractedSeries], csv_path: Path) -> int:
     return row_count
 
 
+def _detect_case_id(
+    meta_path: Path,
+    explicit_case_id: str | None = None,
+    raw_meta: dict[str, Any] | None = None,
+) -> str | None:
+    """Resolve case_id from CLI flag, sibling case.json, or meta.json."""
+    if explicit_case_id and explicit_case_id.strip():
+        return explicit_case_id.strip()
+    sibling_case = meta_path.parent / "case.json"
+    if sibling_case.is_file():
+        try:
+            case_data = json.loads(sibling_case.read_text(encoding="utf-8-sig"))
+            if isinstance(case_data, dict):
+                for key in ("case_id", "id", "task_id"):
+                    val = case_data.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+        except Exception:
+            pass
+    if isinstance(raw_meta, dict):
+        for key in ("case_id", "task_id"):
+            val = raw_meta.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
 def run_pipeline(
     image_path: Path,
     meta_path: Path,
@@ -86,9 +113,11 @@ def run_pipeline(
     plot_box_override: tuple[float, float, float, float] | None = None,
     disable_legend_mask: bool = False,
     debug_dir: Path | None = None,
+    case_id: str | None = None,
 ) -> dict[str, Any]:
     rgb = load_image_rgb(image_path)
     meta = load_meta(meta_path)
+    resolved_case_id = _detect_case_id(meta_path, explicit_case_id=case_id, raw_meta=meta.raw)
     cal = calibrate_plot(rgb, meta, plot_box_override=plot_box_override)
     if disable_legend_mask:
         cal.legend_boxes = []
@@ -109,16 +138,21 @@ def run_pipeline(
                     best_series[idx] = cand
                     retries_used.append(f"{cand.spec.name}@dE={alt_de:.1f}")
 
-    # Secondary fallback: if any series STILL has 0 points and legend masking was active, retry that series without legend mask
-    if cal.legend_boxes and any(len(s.x) == 0 for s in best_series):
+    # Secondary fallback: if any series STILL has 0 points or very low coverage and legend masking was active,
+    # retry that series without legend mask
+    if cal.legend_boxes and any((len(s.x) == 0 or s.coverage < 0.35) for s in best_series):
         saved_boxes = cal.legend_boxes
         cal.legend_boxes = []
         alt_series = extract_all_series(rgb, meta, cal, base_delta_e=base_delta_e + 10.0)
         cal.legend_boxes = saved_boxes
         for idx in range(len(best_series)):
-            if len(best_series[idx].x) == 0 and len(alt_series[idx].x) > 0:
-                best_series[idx] = alt_series[idx]
-                retries_used.append(f"{alt_series[idx].spec.name}@no_legend_mask")
+            cur = best_series[idx]
+            cand = alt_series[idx]
+            if (len(cur.x) == 0 and len(cand.x) > 0) or (
+                cur.coverage < 0.35 and _series_quality_score(cand) > _series_quality_score(cur) + 0.10
+            ):
+                best_series[idx] = cand
+                retries_used.append(f"{cand.spec.name}@no_legend_mask")
 
     output_dir.mkdir(parents=True, exist_ok=True)
     csv_path = output_dir / "data.csv"
@@ -185,11 +219,15 @@ def run_pipeline(
                 "label": meta.x_axis.name,
                 **cal.x_cal.as_dict(),
                 "ticks": meta.x_axis.ticks,
+                "tick_labels": meta.x_axis.tick_labels,
+                "is_categorical": meta.x_axis.is_categorical,
             },
             "y": {
                 "label": meta.y_axis.name,
                 **cal.y_cal.as_dict(),
                 "ticks": meta.y_axis.ticks,
+                "tick_labels": meta.y_axis.tick_labels,
+                "is_categorical": meta.y_axis.is_categorical,
             },
         },
         "series": series_summary,
@@ -197,6 +235,8 @@ def run_pipeline(
         "retries_used": retries_used,
         "warnings": warnings,
     }
+    if resolved_case_id is not None:
+        result = {"case_id": resolved_case_id, **result}
     if overlay_path_str:
         result["verify_overlay"] = overlay_path_str
 
@@ -229,6 +269,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional directory to save verify_overlay.png diagnostic image",
     )
+    parser.add_argument(
+        "--case-id",
+        type=str,
+        default=None,
+        help="Optional case_id to record in result.json (auto-detected from sibling case.json if omitted)",
+    )
 
     args = parser.parse_args(argv)
     box_override = _parse_plot_box_arg(args.plot_box)
@@ -240,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
         plot_box_override=box_override,
         disable_legend_mask=args.no_legend_mask,
         debug_dir=args.debug_dir,
+        case_id=args.case_id,
     )
     print(json.dumps({
         "status": result["status"],

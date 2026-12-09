@@ -16,8 +16,12 @@ from dataclasses import dataclass, field
 import math
 from typing import Any
 
-import cv2
 import numpy as np
+
+try:
+    from scipy import ndimage as _ndi
+except ImportError:  # pragma: no cover - pure-numpy fallback if scipy unavailable
+    _ndi = None
 
 from calibration import CalibrationResult
 from meta_parser import PlotMeta, SeriesSpec
@@ -43,24 +47,49 @@ class ExtractedSeries:
 
 
 def rgb_to_lab_image(rgb: np.ndarray) -> np.ndarray:
-    """Convert uint8 RGB image [H, W, 3] to float32 CIE Lab (L:0..100, a,b:-127..127)."""
-    rgb_f = rgb.astype(np.float32) / 255.0
-    return cv2.cvtColor(rgb_f, cv2.COLOR_RGB2Lab)
+    """Convert uint8 RGB image [H, W, 3] to float32 CIE Lab (D65; L:0..100, a,b:-128..127)."""
+    c = rgb.astype(np.float32) / 255.0
+    lin = np.where(c > 0.04045, np.power((c + 0.055) / 1.055, 2.4), c / 12.92)
+    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
+    x = (0.412453 * r + 0.357580 * g + 0.180423 * b) / 0.950456
+    y = 0.212671 * r + 0.715160 * g + 0.072169 * b
+    z = (0.019334 * r + 0.119193 * g + 0.950227 * b) / 1.088754
+
+    eps = 0.008856
+    fx = np.where(x > eps, np.cbrt(np.maximum(x, 0.0)), 7.787 * x + 16.0 / 116.0)
+    fy = np.where(y > eps, np.cbrt(np.maximum(y, 0.0)), 7.787 * y + 16.0 / 116.0)
+    fz = np.where(z > eps, np.cbrt(np.maximum(z, 0.0)), 7.787 * z + 16.0 / 116.0)
+
+    L = np.where(y > eps, 116.0 * fy - 16.0, 903.3 * y)
+    a = 500.0 * (fx - fy)
+    bb = 200.0 * (fy - fz)
+    return np.stack([L, a, bb], axis=-1).astype(np.float32)
 
 
 def rgb_tuple_to_lab(rgb: tuple[int, int, int]) -> np.ndarray:
-    arr = np.array([[[rgb[0], rgb[1], rgb[2]]]], dtype=np.float32) / 255.0
-    return cv2.cvtColor(arr, cv2.COLOR_RGB2Lab)[0, 0]
+    arr = np.array([[[rgb[0], rgb[1], rgb[2]]]], dtype=np.uint8)
+    return rgb_to_lab_image(arr)[0, 0]
 
 
 def lab_to_rgb_tuple(lab: np.ndarray) -> tuple[int, int, int]:
-    arr = np.array([[lab]], dtype=np.float32)
-    rgb = cv2.cvtColor(arr, cv2.COLOR_Lab2RGB)[0, 0] * 255.0
-    return (
-        int(round(max(0.0, min(255.0, float(rgb[0]))))),
-        int(round(max(0.0, min(255.0, float(rgb[1]))))),
-        int(round(max(0.0, min(255.0, float(rgb[2]))))),
-    )
+    L, a, bb = float(lab[0]), float(lab[1]), float(lab[2])
+    fy = (L + 16.0) / 116.0
+    fx = fy + a / 500.0
+    fz = fy - bb / 200.0
+    thr = 6.0 / 29.0
+    x = 0.950456 * (fx**3 if fx > thr else (fx - 16.0 / 116.0) / 7.787)
+    y = 1.0 * (fy**3 if fy > thr else (fy - 16.0 / 116.0) / 7.787)
+    z = 1.088754 * (fz**3 if fz > thr else (fz - 16.0 / 116.0) / 7.787)
+    r = 3.240479 * x - 1.537150 * y - 0.498535 * z
+    g = -0.969256 * x + 1.875992 * y + 0.041556 * z
+    b = 0.055648 * x - 0.204043 * y + 1.057311 * z
+
+    def _to_srgb(v: float) -> int:
+        v = max(0.0, min(1.0, v))
+        s = 1.055 * (v ** (1.0 / 2.4)) - 0.055 if v > 0.0031308 else 12.92 * v
+        return int(round(max(0.0, min(255.0, s * 255.0))))
+
+    return (_to_srgb(r), _to_srgb(g), _to_srgb(b))
 
 
 def _hue_diff_deg(a1: np.ndarray, b1: np.ndarray, a2: float, b2: float) -> np.ndarray:
@@ -126,6 +155,33 @@ def _refine_series_prototypes(
     refined: list[np.ndarray] = []
     for k, spec in enumerate(series):
         nl = nom_labs[k]
+        if spec.color_omitted:
+            # Color was omitted in meta.json: auto-detect dominant non-background foreground color
+            chrom_mask = valid_roi & (chroma_roi >= 20.0)
+            if int(chrom_mask.sum()) >= 25:
+                pts = lab_roi[chrom_mask]
+                c_pts = chroma_roi[chrom_mask]
+                hues = (np.degrees(np.arctan2(pts[:, 2], pts[:, 1])) + 360.0) % 360.0
+                # Pick dominant 15-degree hue bin
+                bins = np.floor(hues / 15.0).astype(int) % 24
+                dom_bin = int(np.argmax(np.bincount(bins, minlength=24)))
+                dom_hue = dom_bin * 15.0 + 7.5
+                hdiff = np.abs(hues - dom_hue) % 360.0
+                hdiff = np.minimum(hdiff, 360.0 - hdiff)
+                cluster = pts[hdiff <= 22.0]
+                c_cluster = c_pts[hdiff <= 22.0]
+                if len(cluster) >= 15:
+                    core = cluster[c_cluster >= np.percentile(c_cluster, 55)]
+                    refined.append(np.median(core, axis=0).astype(np.float32))
+                    continue
+            # Fallback for achromatic (black/dark gray) single-series plots
+            dark_mask = valid_roi & (chroma_roi < 15.0) & (lab_roi[:, :, 0] < 45.0)
+            if int(dark_mask.sum()) >= 25:
+                refined.append(np.median(lab_roi[dark_mask], axis=0).astype(np.float32))
+            else:
+                refined.append(nl.astype(np.float32))
+            continue
+
         nom_c = float(math.hypot(float(nl[1]), float(nl[2])))
         if nom_c < 14.0:
             # Achromatic (black / gray): keep nominal or gently adapt dark neutral pixels
@@ -273,17 +329,21 @@ def segment_series_masks(
 
 
 def _remove_small_specks(mask: np.ndarray, min_area: int = 5) -> np.ndarray:
-    u8 = mask.astype(np.uint8)
-    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(u8, connectivity=8)
-    if n_cc <= 1:
-        return mask
-    areas = stats[1:, cv2.CC_STAT_AREA]
-    # Keep small dots if the entire series consists of tiny dotted markers
-    if int(areas.max()) < 16:
-        return mask
-    keep = np.zeros(n_cc, dtype=bool)
-    keep[1:] = areas >= min_area
-    return keep[labels]
+    b = mask.astype(bool)
+    if not b.any():
+        return b
+    if _ndi is not None:
+        labels, n_fg = _ndi.label(b, structure=np.ones((3, 3), dtype=int))
+        if n_fg <= 0:
+            return b
+        areas = np.bincount(labels.ravel())[1:]
+        # Keep small dots if the entire series consists of tiny dotted markers
+        if int(areas.max()) < 16:
+            return b
+        keep = np.zeros(n_fg + 1, dtype=bool)
+        keep[1:] = areas >= min_area
+        return keep[labels]
+    return b
 
 
 def _extract_column_runs(
@@ -583,9 +643,13 @@ def _compute_line_metrics(
         return
 
     # Distance transform from foreground mask pixels
-    inv = (~mask).astype(np.uint8)
-    dist_map = cv2.distanceTransform(inv, cv2.DIST_L2, 3)
     h, w = mask.shape
+    if _ndi is not None:
+        dist_map = _ndi.distance_transform_edt(~mask.astype(bool))
+    else:
+        # Pure-numpy fallback: compute exact distance to nearest foreground pixel per sampled point
+        dist_map = None
+        fg_ys, fg_xs = np.nonzero(mask)
 
     dists = []
     hits = 0
@@ -593,7 +657,10 @@ def _compute_line_metrics(
         rx = int(round(px - xl))
         ry = int(round(py - yt))
         if 0 <= rx < w and 0 <= ry < h:
-            d = float(dist_map[ry, rx])
+            if dist_map is not None:
+                d = float(dist_map[ry, rx])
+            else:
+                d = float(np.sqrt(np.min((fg_xs - rx) ** 2 + (fg_ys - ry) ** 2)))
             dists.append(d)
             if d <= 2.5:
                 hits += 1
@@ -654,10 +721,12 @@ def _extract_bar_series(
         return res
 
     # Clean tiny noise and close horizontal gridline gaps inside solid bars
-    u8 = mask.astype(np.uint8)
-    u8 = cv2.morphologyEx(u8, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-    u8 = cv2.morphologyEx(u8, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    clean = u8.astype(bool)
+    b_mask = mask.astype(bool)
+    if _ndi is not None:
+        clean = _ndi.binary_opening(b_mask, structure=np.ones((2, 2), dtype=bool))
+        clean = _ndi.binary_closing(clean, structure=np.ones((3, 3), dtype=bool))
+    else:
+        clean = b_mask
 
     col_counts = clean.sum(axis=0)
     active = col_counts >= 3

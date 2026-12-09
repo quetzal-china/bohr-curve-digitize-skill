@@ -8,9 +8,11 @@ and meta.json schema resilience across all 8 synthetic Ground-Truth test cases.
 from __future__ import annotations
 
 import csv
+import importlib
 import json
 import math
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -122,7 +124,7 @@ def _eval_bar_series(
 
 
 def _ensure_cases_generated() -> list[Path]:
-    if not CASES_DIR.exists() or len(list(CASES_DIR.glob("*/ground_truth.json"))) < 8:
+    if not CASES_DIR.exists() or len(list(CASES_DIR.glob("*/ground_truth.json"))) < 9:
         from synth_bench import generate_all
 
         generate_all(CASES_DIR)
@@ -208,6 +210,8 @@ def test_benchmark_case(case_dir: Path) -> None:
     ]
     for s_name in gt["series"]:
         assert s_name in all_texts, f"Series label '{s_name}' missing from editable SVG <text>: {all_texts}"
+    for cat_lbl in gt.get("expected_x_tick_labels", []):
+        assert cat_lbl in all_texts, f"Categorical X tick label '{cat_lbl}' missing from editable SVG <text>: {all_texts}"
 
     # Save per-case benchmark evaluation report
     (out_case / "bench_eval.json").write_text(
@@ -251,3 +255,89 @@ def test_meta_parser_schema_variations(tmp_path: Path) -> None:
     assert len(m.series) == 2
     assert m.series[0].name == "Curve One"
     assert m.series[1].is_named_color is True
+
+
+def test_zero_cv2_dependency(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Explicitly block cv2 in sys.modules and run the full pipeline end-to-end to prove zero cv2 dependency."""
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    # Remove any cached skill modules so imports are re-executed with cv2 blocked
+    for mod_name in ("meta_parser", "calibration", "extractor", "svg_renderer", "digitize"):
+        sys.modules.pop(mod_name, None)
+
+    digitize_mod = importlib.import_module("digitize")
+    assert sys.modules.get("cv2") is None
+
+    # Verify both a multi-curve line case and a categorical bar case run cleanly without cv2
+    for case_name in ("01_linear_multi_crossing", "09_categorical_bar_chart"):
+        case_dir = CASES_DIR / case_name
+        img_path = next(case_dir.glob("figure.*"))
+        meta_path = case_dir / "meta.json"
+        out_dir = tmp_path / case_name
+        dbg_dir = tmp_path / f"{case_name}_debug"
+
+        res = digitize_mod.run_pipeline(
+            image_path=img_path,
+            meta_path=meta_path,
+            output_dir=out_dir,
+            debug_dir=dbg_dir,
+        )
+        assert res["status"] == "ok", f"Pipeline failed without cv2 on {case_name}: {res}"
+        assert res["svg_validation"]["compliant"] is True
+        assert (out_dir / "data.csv").is_file()
+        assert (out_dir / "figure.svg").is_file()
+        assert (out_dir / "result.json").is_file()
+        assert (dbg_dir / "verify_overlay.png").is_file()
+
+
+def test_case_id_autodetect_and_omitted_color(tmp_path: Path) -> None:
+    """Verify sibling case.json auto-detection, --case-id override, and omitted-color green bar extraction."""
+    src_case = CASES_DIR / "05_single_bar_negative_despined"
+    work_in = tmp_path / "in_case"
+    work_in.mkdir()
+    img_dst = work_in / "figure.png"
+    shutil.copy2(src_case / "figure.png", img_dst)
+
+    # Strip series color from meta.json (actual bars are green #31a354, NOT default blue!)
+    raw_meta = json.loads((src_case / "meta.json").read_text(encoding="utf-8"))
+    raw_meta["series"] = [{"name": "Delta Score", "type": "bar"}]
+    meta_dst = work_in / "meta.json"
+    meta_dst.write_text(json.dumps(raw_meta, indent=2), encoding="utf-8")
+
+    # Add sibling case.json as in Harbor runtime
+    (work_in / "case.json").write_text(
+        json.dumps({"case_id": "harbor-s05-case-05", "task": "digitize"}),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "out_auto"
+    proc = subprocess.run(
+        [sys.executable, str(SKILL_DIR / "digitize.py"), str(img_dst), str(meta_dst), str(out_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    res = json.loads((out_dir / "result.json").read_text(encoding="utf-8"))
+    assert res["case_id"] == "harbor-s05-case-05"
+    assert res["status"] == "ok"
+    assert res["series"][0]["num_points"] == 6
+
+    # Verify explicit --case-id overrides sibling case.json
+    out_override = tmp_path / "out_override"
+    proc2 = subprocess.run(
+        [
+            sys.executable,
+            str(SKILL_DIR / "digitize.py"),
+            str(img_dst),
+            str(meta_dst),
+            str(out_override),
+            "--case-id",
+            "explicit-override-99",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc2.returncode == 0, f"STDOUT: {proc2.stdout}\nSTDERR: {proc2.stderr}"
+    res2 = json.loads((out_override / "result.json").read_text(encoding="utf-8"))
+    assert res2["case_id"] == "explicit-override-99"

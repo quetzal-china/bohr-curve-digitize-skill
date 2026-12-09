@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import re
 from typing import Any
 from xml.sax.saxutils import escape
 import xml.etree.ElementTree as ET
 
-import cv2
 import numpy as np
+from PIL import Image, ImageDraw
 
 from calibration import AxisCalibration, CalibrationResult
 from extractor import ExtractedSeries
@@ -401,15 +402,17 @@ def validate_svg(svg_path: str | Path) -> dict[str, Any]:
       - No NaN / Inf coordinates
     """
     text = Path(svg_path).read_text(encoding="utf-8")
-    lower_t = text.lower()
-    has_nan_inf = ("nan" in lower_t and ('="nan' in lower_t or ",nan" in lower_t or " nan" in lower_t)) or (
-        '="inf' in lower_t or ",inf" in lower_t
-    )
-
     root = ET.fromstring(text)
 
     def strip_ns(tag: str) -> str:
         return tag.split("}", 1)[-1] if "}" in tag else tag
+
+    geom_attrs = {
+        "x", "y", "x1", "y1", "x2", "y2", "width", "height",
+        "d", "viewBox", "cx", "cy", "r", "rx", "ry", "points",
+    }
+    nan_inf_re = re.compile(r"(?<![a-zA-Z0-9_])(?:nan|inf)(?![a-zA-Z0-9_])", re.IGNORECASE)
+    has_nan_inf = False
 
     image_count = 0
     text_count = 0
@@ -423,6 +426,9 @@ def validate_svg(svg_path: str | Path) -> dict[str, Any]:
         elif t == "text":
             if (elem.text or "").strip():
                 text_count += 1
+        for k, v in elem.attrib.items():
+            if k in geom_attrs and nan_inf_re.search(v):
+                has_nan_inf = True
 
     # Count vector primitives specifically inside id="data-series"
     for elem in root.iter():
@@ -460,30 +466,35 @@ def render_verify_overlay(
       - Detected plot box (cyan rectangle)
       - Detected/masked legend boxes (amber rectangle)
       - Re-projected extracted curves (bright magenta/lime outline) & bars (outlined boxes)
+    Pure PIL implementation (zero OpenCV dependency).
     """
-    vis = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR).copy()
+    im = Image.fromarray(np.ascontiguousarray(rgb, dtype=np.uint8), mode="RGB")
+    draw = ImageDraw.Draw(im)
     pb = cal.plot_box
 
-    # Draw plot box in cyan
-    cv2.rectangle(
-        vis,
-        (int(round(pb.x_left)), int(round(pb.y_top))),
-        (int(round(pb.x_right)), int(round(pb.y_bottom))),
-        (255, 220, 0),
-        2,
+    # Draw plot box in cyan (RGB)
+    draw.rectangle(
+        [
+            int(round(pb.x_left)),
+            int(round(pb.y_top)),
+            int(round(pb.x_right)),
+            int(round(pb.y_bottom)),
+        ],
+        outline=(0, 220, 255),
+        width=2,
     )
 
-    # Draw masked legend boxes in orange-yellow
+    # Draw masked legend boxes in amber/orange (RGB)
     for bx0, by0, bx1, by1 in cal.legend_boxes:
-        cv2.rectangle(vis, (bx0, by0), (bx1, by1), (0, 180, 255), 2)
+        draw.rectangle([int(bx0), int(by0), int(bx1), int(by1)], outline=(255, 180, 0), width=2)
 
-    # Overlay extracted series
+    # Overlay extracted series (RGB colors)
     overlay_colors = [
         (255, 0, 255),  # magenta
         (0, 220, 0),    # bright green
-        (255, 140, 0),  # deep sky blue
-        (0, 255, 255),  # yellow
-        (180, 0, 255),  # pink
+        (0, 140, 255),  # deep sky blue
+        (255, 255, 0),  # yellow
+        (255, 0, 180),  # pink
     ]
     for idx, s in enumerate(series_list):
         col = overlay_colors[idx % len(overlay_colors)]
@@ -495,19 +506,17 @@ def render_verify_overlay(
                 x1 = int(round(cx + 0.5 * bw))
                 y0 = int(round(min(cy, yb)))
                 y1 = int(round(max(cy, yb)))
-                cv2.rectangle(vis, (x0, y0), (x1, y1), col, 2)
-                cv2.circle(vis, (int(round(cx)), int(round(cy))), 4, (0, 0, 0), -1)
-                cv2.circle(vis, (int(round(cx)), int(round(cy))), 2, col, -1)
+                draw.rectangle([x0, y0, x1, y1], outline=col, width=2)
+                icx, icy = int(round(cx)), int(round(cy))
+                draw.ellipse([icx - 4, icy - 4, icx + 4, icy + 4], fill=(0, 0, 0))
+                draw.ellipse([icx - 2, icy - 2, icx + 2, icy + 2], fill=col)
         else:
-            pts = np.array(
-                [[int(round(x)), int(round(y))] for x, y in zip(s.px, s.py)],
-                dtype=np.int32,
-            )
+            pts = [(int(round(x)), int(round(y))) for x, y in zip(s.px, s.py)]
             if len(pts) >= 2:
-                cv2.polylines(vis, [pts], isClosed=False, color=(0, 0, 0), thickness=3)
-                cv2.polylines(vis, [pts], isClosed=False, color=col, thickness=1)
+                draw.line(pts, fill=(0, 0, 0), width=3)
+                draw.line(pts, fill=col, width=1)
 
     out_p = Path(out_png_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out_p), vis)
+    im.save(out_p, format="PNG")
     return out_p

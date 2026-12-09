@@ -25,16 +25,16 @@
 ## 好作品
 
 ### 模块架构与职责分工
-提交包全部为轻量纯文本模块，零深度学习大权重依赖，仅依赖通用科学计算库（`numpy`、`opencv`、`pillow`）：
+提交包全部为轻量纯文本模块，零深度学习大权重依赖，**零 OpenCV (`cv2`) 依赖**，仅依赖标准科学计算库（`numpy`、`scipy`、`PIL/Pillow`，且形态学/连通域/距离变换均内置纯 `numpy` 降级路径）：
 
 | 文件 | 核心职责 |
 |---|---|
-| `SKILL.md` | 运行时 AI 入口操作手册（含合法 YAML frontmatter）：指导 AI 先检查真实 `meta.json` 结构，再执行 `digitize.py`、审计 `result.json` 与叠图诊断，并在异常时按决策规则触发兜底参数重跑。 |
-| `digitize.py` | 命令行主引擎（严格遵循 `digitize.py <图片> <meta.json> <输出目录>` 约定），串联全流程并内置质量评分与自适应阈值重试闭环，导出 `data.csv`、`figure.svg`、`result.json`。 |
-| `meta_parser.py` | 防御性 Schema 兼容解析层：同时支持嵌套/扁平、中英文字段别名，支持 Hex / RGB / CSS / matplotlib / 中文颜色名及 `10^k`、`50%` 等科学计数刻度解析，避免因字段差异导致 KeyError 崩溃。 |
-| `calibration.py` | 多线索坐标框定位器（兼容四边闭合框、L 型开放坐标轴与底色面板）+ 亚像素脊线精修 + 图内有框/无框图例自动定位屏蔽（结合字符连通域筛选，避免误把网格单元当图例）+ 脊线刻度线检测（自动识别如 matplotlib 默认 5% 留白内缩刻度）+ 三模式坐标标定器（线性 / `log10` / 坐标框高度比例）。 |
-| `extractor.py` | CIE Lab 感知色空间多系列分离引擎：引入背景白、浅灰网格线和中性深色锚点作为竞争目标，并内置自适应颜色原型对齐（处理 `"blue"`/`"red"` 等泛化色名与 JPEG 压缩色偏）；折线采用双向动量追踪 + Hampel 孤立尖峰抑制 + 三次 Hermite 跨交叉/虚线/图例遮挡平滑桥接；竖棒采用基线连通性校验 + 棒体内段中位数亚像素顶边估计（抗抗锯齿角点与浮动图例色块干扰）。 |
-| `svg_renderer.py` | 纯 Python 原生可编辑 SVG 生成器：直接构造语义分组（`#grid`、`#data-series`、`#axes`、`#ticks`、`#labels`、`#legend`），保证所有刻度、轴名、标题、图例均为原生 `<text>` 元素（配中英文字体回退栈），所有折线为 `<path>`、所有竖棒为 `<rect>`，零 `<image>`；附带 XML 强断言校验器与 `verify_overlay.png` 叠图诊断渲染器。 |
+| `SKILL.md` | 运行时 AI 入口操作手册（含合法 YAML frontmatter）：指导 AI 先检查 `/input`（`task.md`、`case.json`、图片与 `meta.json`）及 Python 环境，再执行 `digitize.py`、审计 `data.csv`/`figure.svg`/`result.json`（含 `output_contract` / `case_id` 字段校验），并在异常时按决策规则触发兜底参数重跑。 |
+| `digitize.py` | 命令行主引擎（严格遵循 `digitize.py <图片> <meta.json> <输出目录>` 约定），支持 `--case-id` 及自动读取同级 `case.json` 中的 `case_id`，串联全流程并内置质量评分与自适应阈值/无图例掩码重试闭环，导出 `data.csv`、`figure.svg`、`result.json`。 |
+| `meta_parser.py` | 防御性 Schema 兼容解析层：同时支持嵌套/扁平、中英文字段别名、字典形态 `series`、缺失系列颜色自动回退标记、竖棒图字符串分类横轴刻度（如 `["Ctrl","Low","Mid","High"]`），以及 Hex / RGB / CSS / matplotlib / 中文颜色名和 `10^k`、`50%` 等科学计数刻度解析。 |
+| `calibration.py` | 纯 `numpy` + `scipy.ndimage` 多线索坐标框定位器（兼容四边闭合框、L 型开放坐标轴与底色面板）+ 亚像素脊线精修 + 图内有框/无框图例自动定位屏蔽（结合前景与封闭背景空洞连通域检测，避免网格线粘连漏检）+ 脊线刻度线检测（自动识别数值内缩留白与分类竖棒刻度）+ 三模式坐标标定器（线性 / `log10` / 坐标框高度比例）。 |
+| `extractor.py` | 纯 `numpy` 矢量化 D65 CIE Lab 感知色空间多系列分离引擎：引入背景白、浅灰网格线和中性深色锚点作为竞争目标，内置自适应颜色原型对齐及无色标系列主色自动检测；折线采用双向动量追踪 + Hampel 孤立尖峰抑制 + 三次 Hermite 跨交叉/虚线/图例遮挡平滑桥接；竖棒采用 `scipy.ndimage` 形态学清理 + 基线连通性校验 + 棒体内段中位数亚像素顶边估计。 |
+| `svg_renderer.py` | 纯 Python 原生可编辑 SVG 生成器：直接构造语义分组（`#grid`、`#data-series`、`#axes`、`#ticks`、`#labels`、`#legend`），保证所有刻度（含分类字符串刻度）、轴名、标题、图例均为原生 `<text>` 元素（配中英文字体回退栈），所有折线为 `<path>`、所有竖棒为 `<rect>`，零 `<image>`；附带仅针对几何属性的 XML 强断言校验器（避免 `"Nanoparticle"` 等科学词汇误报）与纯 PIL `verify_overlay.png` 叠图诊断渲染器。 |
 
 ### 主要步骤与判断规则
 1. **读元数据 → 定位坐标框与图例 → 三模标定**：显式给出 `limits`/`range` 时按框边精确标定；`height_ratio` 模式强制按 `(y_bottom - py) / (y_bottom - y_top)` 映射；仅给 `ticks` 时先检测脊线刻度峰并做线性回归，拟合残差合格则自动还原内缩边距。
@@ -47,18 +47,19 @@
 ## 好效果
 
 ### 本地验证方案与实测结果
-由于赛题公开数据包 `public-manifest.json` 中 `resources` 为空（无公开示例图片与 `meta.json`），我们在本地构建了包含 **8 类带已知真值（Ground Truth）的合成测试集**（通过 `pytest` 自动化闭环评测，覆盖全部声明图表类型、纵轴三模式、中英文元数据格式及干扰场景），实测全部 **9/9 项测试通过（含 Schema 变异单元测试）**：
+由于赛题公开数据包 `public-manifest.json` 中 `resources` 为空（无公开示例图片与 `meta.json`），我们在本地构建了包含 **9 类带已知真值（Ground Truth）的合成测试集**（通过 `pytest` 自动化闭环评测，覆盖全部声明图表类型、纵轴三模式、分类字符串横轴竖棒图、中英文元数据格式及干扰场景），实测全部 **12/12 项测试通过（含零 `cv2` 阻断测试、Schema 变异单元测试与 `case.json`/缺省色标测试）**：
 
 | 测试案例 | 场景特征 | 系列完整率 | 数值误差（nRMSE / nMAE） | 相关系数 Pearson $r$ | SVG 合规校验 |
 |---|---|---:|---:|---:|---|
 | `01_linear_multi_crossing` | 3 系列线性折线 + 多交叉点 + 网格 + 图内图例 + 仅给刻度（默认留白） | 3/3 (100%) | nRMSE `0.046% – 0.074%` | `0.999998 – 1.000000` | ✅ `<image>=0`, `<text>` 齐全, 3 `<path>` |
 | `02_semilog_y_multi` | 2 系列半对数 Y 轴（`1e-2`–`1e2`，跨 4 数量级） | 2/2 (100%) | 对数空间 nRMSE `0.016% – 0.036%` | `1.000000` | ✅ `<image>=0`, `<text>` 齐全, 2 `<path>` |
 | `03_height_ratio_y` | 2 系列纵轴高度比例模式 `[0, 1]`（无纵轴数字刻度） | 2/2 (100%) | nRMSE `0.094% – 0.095%` | `0.999996 – 0.999997` | ✅ `<image>=0`, `<text>` 齐全, 2 `<path>` |
-| `04_grouped_bar_chart` | 2 系列分组竖棒图（10 根竖棒） | 10/10 棒 (100%) | nMAE_x `0.08%`, nMAE_y `0.31% – 0.35%` | `0.999995 – 0.999997` | ✅ `<image>=0`, `<text>` 齐全, 10 `<rect>` |
-| `05_single_bar_negative_despined` | 正负值竖棒 + L 型去上右框坐标轴 + 无边框图例 | 6/6 棒 (100%) | nMAE_x `0.12%`, nMAE_y `0.27%` | `0.999999` | ✅ `<image>=0`, `<text>` 齐全, 6 `<rect>` |
+| `04_grouped_bar_chart` | 2 系列分组竖棒图（10 根竖棒） | 10/10 棒 (100%) | nMAE_x `0.06%`, nMAE_y `0.19% – 0.22%` | `0.999995 – 0.999997` | ✅ `<image>=0`, `<text>` 齐全, 10 `<rect>` |
+| `05_single_bar_negative_despined` | 正负值竖棒 + L 型去上右框坐标轴 + 无边框图例 | 6/6 棒 (100%) | nMAE_x `0.02%`, nMAE_y `0.16%` | `0.999999` | ✅ `<image>=0`, `<text>` 齐全, 6 `<rect>` |
 | `06_jpeg_noisy_close_colors` | 低分辨率 JPEG 压缩伪影（quality=55）+ 泛化色名（`"blue"`/`"red"`） | 2/2 (100%) | nRMSE `0.34% – 0.35%` | `0.999976 – 0.999980` | ✅ `<image>=0`, `<text>` 齐全, 2 `<path>` |
 | `07_chinese_height_ratio_percent` | 中文轴名/图例 + 百分比高度比例 `[0, 100]` + 中文 `meta.json` 键名 | 2/2 (100%) | nRMSE `0.062% – 0.076%` | `1.000000` | ✅ `<image>=0`, 中文 `<text>` 齐全, 2 `<path>` |
 | `08_black_and_dashed_lines` | 纯黑实线（与黑坐标框同色）+ 暗红虚线 + 曲线穿图例背后 | 2/2 (100%) | nRMSE `0.35% – 0.47%` | `0.999915 – 0.999942` | ✅ `<image>=0`, `<text>` 齐全, 2 `<path>` |
+| `09_categorical_bar_chart` | 分类字符串 X 刻度（`Ctrl/Low/Mid/High`）+ 省略系列颜色主色自检 | 4/4 棒 (100%) | nMAE_x `<0.01%`, nMAE_y `0.18%` | `0.999999` | ✅ `<image>=0`, 分类 `<text>` 齐全, 4 `<rect>` |
 
 同时，我们对所有案例生成的 `verify_overlay.png` 进行了人工视觉抽检，确认坐标框、图例遮罩区域、折线轨迹和竖棒边界均与原图亚像素级贴合；并直接检查生成的 `figure.svg` 源码，确认文字均以原生 `<text>` 保存、折线与竖棒分别为语义分组的 `<path>` 与 `<rect>`。
 

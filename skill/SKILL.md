@@ -15,10 +15,11 @@ This skill guides an AI agent to run a deterministic Python computer-vision and 
 
 ## Scope & Capability Boundaries
 
-- **Supported chart types**: 2D line charts (`line`) and vertical bar charts (`bar`, including grouped bars and positive/negative bars), as well as mixed line+bar plots.
+- **Supported chart types**: 2D line charts (`line`) and vertical bar charts (`bar`, including single, grouped, categorical-X, and positive/negative bars), as well as mixed line+bar plots.
 - **Supported axes**:
-  - X-axis: `linear`
+  - X-axis: `linear` (numeric or categorical string labels on bar charts)
   - Y-axis: `linear`, `log10` (semi-log), or `height_ratio` (vertical coordinate expressed as a fraction/percentage of plot-box height).
+- **Dependencies**: Pure `numpy` + `scipy` + `PIL` (Pillow) only — **zero OpenCV (`cv2`) dependency**.
 - **Explicit non-goals**:
   - Recovered values are visual estimates from raster pixels, not lost original experimental measurement logs.
   - Never embed the original PNG/JPG bitmap (`<image>`) inside `figure.svg`.
@@ -42,23 +43,26 @@ All scripts live alongside this `SKILL.md`:
 
 ## Standard Runtime Workflow (Follow Step by Step)
 
-### Step 1 — Inspect Input Files First (Never Assume Schema Blindly)
+### Step 1 — Inspect `/input` & Verify Python Environment First
 
-Before running any extraction, inspect the input directory, image file, and raw `meta.json`:
+Before running extraction, inspect all input files (including runtime `task.md` and `case.json` if present) and confirm the scientific Python stack is available:
 
 ```bash
-ls -la <input_dir>
+ls -la /input <input_dir>
+cat /input/task.md 2>/dev/null || true
+cat /input/case.json 2>/dev/null || true
 cat <meta.json>
+python3 -c "import numpy, scipy, PIL; print('ok')"
 ```
 
 Check:
-- Exact image path (`.png` or `.jpg`/`.jpeg`) and `meta.json` path.
-- How `meta.json` encodes axis labels, ticks, limits, axis types (`linear` / `log` / `height_ratio`), and series names/colors/chart types.
-- Note whether `meta.json` specifies explicit axis limits (`limits`/`range`/`min`/`max`) or only `ticks`, and whether series colors are exact hex codes or descriptive color names (e.g., `"blue"`, `"红"`).
+- Exact image path (`.png` or `.jpg`/`.jpeg`), `meta.json` path, and required `<output_dir>` from `task.md` / `case.json`.
+- Any runtime `output_contract` or extra required fields in `result.json` (such as `case_id`).
+- How `meta.json` encodes axis labels, ticks (numeric or categorical strings), limits, axis types (`linear` / `log` / `height_ratio`), and series names/colors/chart types.
 
 ### Step 2 — Run `digitize.py` with Diagnostic Overlay in a Separate Debug Directory
 
-Run the bundled `digitize.py` using the required 3-argument positional interface, placing diagnostic overlays outside `<output_dir>` so `<output_dir>` stays clean:
+Run the bundled `digitize.py` using the required 3-argument positional interface, placing diagnostic overlays outside `<output_dir>` so `<output_dir>` stays clean (`case_id` is auto-detected from a sibling `case.json` or can be passed with `--case-id`):
 
 ```bash
 python3 <skill_dir>/digitize.py <image> <meta.json> <output_dir> --debug-dir /tmp/digitize_debug
@@ -66,42 +70,44 @@ python3 <skill_dir>/digitize.py <image> <meta.json> <output_dir> --debug-dir /tm
 
 *(If `digitize.py` is invoked directly from the skill directory or copied to `/app`, `python3 digitize.py <image> <meta.json> <output_dir>` works identically.)*
 
-### Step 3 — Audit `result.json`, `data.csv`, and `figure.svg`
+### Step 3 — Audit `data.csv`, `figure.svg`, and `result.json` (Plus `output_contract`)
 
-Read the printed JSON summary and `<output_dir>/result.json`. Verify all quality gates:
+Read the printed JSON summary and `<output_dir>/result.json`. Verify every gate:
 
-1. **Output completeness**:
-   - `<output_dir>/data.csv` exists, header is strictly `series,x,y`, no `NaN`/`Inf`.
-   - `<output_dir>/figure.svg` exists.
+1. **Output completeness (NEVER leave empty outputs)**:
+   - `<output_dir>/data.csv` exists, header is strictly `series,x,y`, non-empty finite numeric rows for **every** series.
+   - `<output_dir>/figure.svg` exists and is non-empty valid XML.
    - `<output_dir>/result.json` exists and `status == "ok"`.
-2. **SVG editability & vector integrity** (`result.json -> svg_validation`):
-   - `valid_xml == true`
-   - `compliant == true`
+2. **Runtime `output_contract` compliance**:
+   - Check `/input/task.md` and `/input/case.json` for any required `result.json` fields (`case_id`, custom contract keys, or exact output filenames). If any extra contract field is required beyond what `digitize.py` emits, merge it into `<output_dir>/result.json` without removing existing metrics.
+3. **SVG editability & vector integrity** (`result.json -> svg_validation`):
+   - `valid_xml == true` and `compliant == true`
    - `image_count == 0` (must NEVER contain `<image>`)
    - `text_count > 0` (axis labels, tick labels, and legend entries are editable `<text>`)
    - `data_primitive_count > 0` (`<path>` for lines, `<rect>` for bars)
-3. **Extraction quality** (`result.json -> series`):
+4. **Extraction quality** (`result.json -> series`):
    - Every expected series in `meta.json` has `num_points > 0` (for line charts typically 40–200 points; for bar charts matching the exact bar count).
-   - `pixel_rmse <= 3.0` and `coverage >= 0.85` for each series.
+   - `pixel_rmse <= 3.5` and `coverage >= 0.85` for each series.
    - `axes.x` and `axes.y` calibrated ranges and modes (`linear`, `log10`, `height_ratio`) match `meta.json`.
 
 ### Step 4 — Decision Rules & Fallback Recovery (When Any Gate Fails)
 
-If Step 3 reveals a warning, missing series, poor coverage (`< 0.85`), elevated `pixel_rmse` (`> 3.5`), or misaligned `verify_overlay.png`:
+If Step 3 reveals a warning, any empty series (`num_points == 0`), poor coverage (`< 0.85`), elevated `pixel_rmse` (`> 3.5`), or misaligned `verify_overlay.png`:
 
-1. **Unusual `meta.json` structure**:
+1. **Inspect stderr, `result.json`, and `/tmp/digitize_debug/verify_overlay.png`** to identify whether the issue is `meta.json` parsing, plot-box detection, color threshold, or legend masking.
+2. **Unusual `meta.json` structure**:
    - If `meta_parser.py` missed an unconventional field name (for example, deeply nested custom JSON keys or unusual non-standard color descriptors), write a clean normalized temporary JSON `/tmp/normalized_meta.json` with standard keys (`chart_type`, `title`, `x_axis: {label, type, limits, ticks}`, `y_axis: {label, type, limits, ticks}`, `series: [{name, color, type}]`) and re-run `digitize.py <image> /tmp/normalized_meta.json <output_dir>`.
-2. **Plot-box misalignment** (e.g., double frame, heavy watermark, or faint axis spines):
-   - Inspect `/tmp/digitize_debug/verify_overlay.png` (the cyan rectangle shows the detected plot box) or measure spine pixel coordinates directly, then re-run with:
+3. **Plot-box misalignment** (e.g., double frame, heavy watermark, or faint axis spines):
+   - Check the cyan rectangle in `/tmp/digitize_debug/verify_overlay.png` or measure spine pixel coordinates directly, then re-run with:
      ```bash
      python3 <skill_dir>/digitize.py <image> <meta.json> <output_dir> --plot-box x_left,x_right,y_top,y_bottom --debug-dir /tmp/digitize_debug
      ```
-3. **Faint / low-contrast / JPEG-degraded series color**:
+4. **Faint / low-contrast / JPEG-degraded series color**:
    - Re-run with a relaxed CIE Lab threshold (`--delta-e 36` or `--delta-e 44`), or tighten (`--delta-e 18`) if two very close colors bleed into each other.
-4. **Curve occluded or falsely masked by legend detector**:
-   - Check the orange rectangle in `/tmp/digitize_debug/verify_overlay.png`. If it incorrectly overlaps a data curve or bar, re-run with `--no-legend-mask`.
-5. **Final verification**:
-   - Confirm `<output_dir>` contains `data.csv`, `figure.svg`, and `result.json`, and re-check that every series name and axis label appears cleanly in `data.csv` and `figure.svg`.
+5. **Curve occluded or falsely masked by legend detector**:
+   - Check the amber rectangle in `/tmp/digitize_debug/verify_overlay.png`. If it incorrectly overlaps a data curve or bar, re-run with `--no-legend-mask`.
+6. **Final verification**:
+   - Confirm `<output_dir>` contains non-empty, valid `data.csv`, `figure.svg`, and `result.json` matching any runtime `output_contract`. Never leave empty outputs.
 
 ---
 
@@ -113,4 +119,5 @@ python3 digitize.py <image> <meta.json> <output_dir>
     [--plot-box XL,XR,YT,YB]           Manual pixel plot-box override
     [--no-legend-mask]                 Disable automatic in-plot legend masking
     [--debug-dir DIR]                  Write verify_overlay.png diagnostic image here
+    [--case-id ID]                     Record case_id in result.json (auto-detected from sibling case.json)
 ```

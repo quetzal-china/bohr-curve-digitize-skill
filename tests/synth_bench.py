@@ -2,7 +2,7 @@
 """
 Synthetic Ground-Truth Benchmark Generator for S05 Curve Digitization.
 
-Generates 8 diverse, realistic scientific plot test cases (PNG/JPG + meta.json + ground_truth.json):
+Generates 9 diverse, realistic scientific plot test cases (PNG/JPG + meta.json + ground_truth.json):
   1. linear_multi_crossing   : 3-series linear line chart with crossings, gridlines, inside legend (matplotlib default margins)
   2. semilog_y_multi         : 2-series semi-log Y (log10) line chart spanning 4 orders of magnitude, explicit limits
   3. height_ratio_y          : 2-series line chart with Y-axis expressed as plot-box height ratio [0, 1]
@@ -11,6 +11,7 @@ Generates 8 diverse, realistic scientific plot test cases (PNG/JPG + meta.json +
   6. jpeg_noisy_close_colors : JPEG-compressed low-res line chart with similar colors & generic color names in meta.json
   7. chinese_labels_mixed    : Chinese axis labels/legend + height-ratio percentage [0, 100] + flat/Chinese meta.json schema
   8. black_and_dashed_lines  : Black curve + colored dashed curve (tests black spine vs black curve separation & dashed bridging)
+  9. categorical_bar_chart   : Single-series vertical bar chart with categorical string X ticks (["Ctrl", "Low", "Mid", "High"])
 """
 
 from __future__ import annotations
@@ -506,6 +507,55 @@ def gen_case_08_black_and_dashed_lines(out_root: Path) -> Path:
     return _save_case(out_root / "08_black_and_dashed_lines", fig, meta, gt, ext="png", dpi=150)
 
 
+def gen_case_09_categorical_bar_chart(out_root: Path) -> Path:
+    """Vertical bar chart with categorical string X ticks (['Ctrl', 'Low', 'Mid', 'High']) and no explicit x_limits."""
+    _configure_fonts()
+    fig, ax = plt.subplots(figsize=(6.8, 4.5))
+    cats = ["Ctrl", "Low", "Mid", "High"]
+    xs = np.arange(len(cats), dtype=np.float64)
+    ys = np.array([24.5, 48.0, 76.5, 61.0])
+
+    ax.bar(cats, ys, width=0.52, color="#3b7dd8", label="Nanoparticle Uptake")
+    ax.set_ylim(0.0, 100.0)
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
+    ax.set_xlabel("Treatment Group")
+    ax.set_ylabel("Uptake (%)")
+    ax.set_title("Gold Nanoparticle Uptake by Dose")
+    ax.grid(axis="y", linestyle="--", alpha=0.4, color="#bbbbbb")
+    ax.set_axisbelow(True)
+    ax.legend(loc="upper left", frameon=True)
+    fig.tight_layout()
+
+    # Intentionally omit x limits and series color to test categorical tick regression + dominant-color fallback!
+    meta = {
+        "title": "Gold Nanoparticle Uptake by Dose",
+        "chart_type": "bar",
+        "x_axis": {
+            "label": "Treatment Group",
+            "ticks": ["Ctrl", "Low", "Mid", "High"],
+        },
+        "y_axis": {
+            "label": "Uptake (%)",
+            "type": "linear",
+            "limits": [0, 100],
+            "ticks": [0, 20, 40, 60, 80, 100],
+        },
+        "series": [
+            {"name": "Nanoparticle Uptake", "type": "bar"},
+        ],
+    }
+    gt = {
+        "case": "09_categorical_bar_chart",
+        "chart_type": "bar",
+        "y_mode": "linear",
+        "expected_x_tick_labels": ["Ctrl", "Low", "Mid", "High"],
+        "series": {
+            "Nanoparticle Uptake": {"x": xs.tolist(), "y": ys.tolist()},
+        },
+    }
+    return _save_case(out_root / "09_categorical_bar_chart", fig, meta, gt, ext="png", dpi=150)
+
+
 def generate_all(out_root: Path) -> list[Path]:
     generators = [
         gen_case_01_linear_multi_crossing,
@@ -516,6 +566,7 @@ def generate_all(out_root: Path) -> list[Path]:
         gen_case_06_jpeg_noisy_close_colors,
         gen_case_07_chinese_height_ratio_percent,
         gen_case_08_black_and_dashed_lines,
+        gen_case_09_categorical_bar_chart,
     ]
     paths = []
     for gen in generators:
