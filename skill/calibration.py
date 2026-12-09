@@ -454,8 +454,19 @@ def detect_plot_box(rgb: np.ndarray, hint: tuple[float, float, float, float] | N
                 if upper_hs:
                     yt_est = min(ht[0] for ht in upper_hs)
                 else:
-                    fg_above = ((contrast[: max(1, yb - 4), bx0 : bx1 + 1] >= 25.0) | (chroma[: max(1, yb - 4), bx0 : bx1 + 1] >= 25.0))
+                    fg_above = (contrast[: max(1, yb - 4), bx0 : bx1 + 1] >= 25.0) | (
+                        chroma[: max(1, yb - 4), bx0 : bx1 + 1] >= 25.0
+                    )
                     fg_rows = np.flatnonzero(fg_above.any(axis=1))
+                    # Exclude isolated top title text rows (top 12% of image with a blank vertical gap below)
+                    if len(fg_rows) > 1:
+                        title_band_lim = int(0.12 * h)
+                        gap_min = max(8, int(0.02 * h))
+                        diffs = np.diff(fg_rows)
+                        gap_idxs = np.flatnonzero((diffs >= gap_min) & (fg_rows[:-1] <= title_band_lim))
+                        if len(gap_idxs) > 0:
+                            last_title_idx = int(gap_idxs[-1])
+                            fg_rows = fg_rows[last_title_idx + 1 :]
                     yt_est = max(int(0.05 * h), int(fg_rows[0]) - 8) if len(fg_rows) > 0 else int(0.10 * h)
                 if yb - yt_est >= 0.25 * h:
                     yb_f = _refine_line_subpixel(contrast, yb, bx0, bx1, horizontal=True)
@@ -975,13 +986,13 @@ def _fit_ticks_to_peaks(
     Prefers higher match count, stronger (longer) major ticks over shorter minor ticks, and lower RMS.
     Returns (slope, intercept, n_matched, rms_residual_px, mean_strength) for u = slope * px + intercept, or None.
     """
-    min_req = 2 if (is_categorical or mode == "linear") else 3
+    min_req = 2
     if len(tick_vals) < min_req or len(peaks) < min_req:
         return None
 
     if mode == "log10":
         valid_ticks = [t for t in tick_vals if t > 0]
-        if len(valid_ticks) < 3:
+        if len(valid_ticks) < 2:
             return None
         u_vals = np.array([math.log10(t) for t in sorted(valid_ticks)], dtype=np.float64)
     else:
@@ -999,12 +1010,20 @@ def _fit_ticks_to_peaks(
     if len(filtered) < min_req:
         return None
 
+    # For log10 (especially 2-tick padded axes), filter out shorter minor ticks (2e^k..9e^k)
+    # so they cannot hijack the major-tick fit!
+    if mode == "log10" and len(filtered) > n:
+        max_st = max(p[1] for p in filtered)
+        major_only = [p for p in filtered if p[1] >= 0.72 * max_st]
+        if len(major_only) >= min_req:
+            filtered = major_only
+
     peaks_arr = np.array([p[0] for p in filtered], dtype=np.float64)
     strengths_arr = np.array([p[1] for p in filtered], dtype=np.float64)
 
     best: tuple[int, float, float, float, float, float] | None = None
-    min_span_frac = 0.38 if is_categorical else 0.55
-    max_margin_frac = 0.32 if is_categorical else 0.25
+    min_span_frac = 0.38 if (is_categorical or (mode == "log10" and n == 2)) else 0.55
+    max_margin_frac = 0.32 if (is_categorical or (mode == "log10" and n == 2)) else 0.25
 
     for p0 in peaks_arr:
         for p1 in peaks_arr:
@@ -1063,9 +1082,11 @@ def _calibrate_single_axis(
     out_peaks: list[tuple[float, float]],
     in_peaks: list[tuple[float, float]],
     descending_px: bool,
+    warnings: list[str] | None = None,
 ) -> tuple[AxisCalibration, list[float]]:
     """
     Calibrate one axis, evaluating BOTH outward and inward tick strips and picking the best fit.
+    Respects reversed monotonic axes (e.g. decreasing FTIR X-axis or top-down Y-axis).
     Returns (AxisCalibration, chosen_peak_positions).
     """
     mode = axis_spec.mode
@@ -1076,25 +1097,32 @@ def _calibrate_single_axis(
 
     chosen_peaks = [p[0] for p in (out_peaks if len(out_peaks) >= len(in_peaks) else in_peaks)]
 
+    if mode == "log10":
+        nonpos_ticks = [t for t in axis_spec.ticks if t <= 0]
+        if nonpos_ticks and warnings is not None:
+            warnings.append(f"Excluded nonpositive tick(s) {nonpos_ticks} on log10 axis '{axis_spec.name}'.")
+
     # Case 0: explicit pixel_ticks provided in meta.json
     if len(axis_spec.pixel_ticks) >= 2:
-        pxs = np.array([pt[0] for pt in axis_spec.pixel_ticks], dtype=np.float64)
-        vals = np.array([pt[1] for pt in axis_spec.pixel_ticks], dtype=np.float64)
-        u_vals = np.log10(np.maximum(vals, 1e-300)) if mode == "log10" else vals
-        A = np.vstack([pxs, np.ones_like(pxs)]).T
-        slope, intercept = np.linalg.lstsq(A, u_vals, rcond=None)[0]
-        cal = AxisCalibration(
-            mode=mode,
-            slope=float(slope),
-            intercept=float(intercept),
-            box_min=0.0,
-            box_max=1.0,
-            method="meta_pixel_ticks",
-            matched_ticks=len(pxs),
-        )
-        cal.box_min = float(cal.px_to_val(p_start))
-        cal.box_max = float(cal.px_to_val(p_end))
-        return cal, chosen_peaks
+        pts = [(pt[0], pt[1]) for pt in axis_spec.pixel_ticks if (mode != "log10" or pt[1] > 0)]
+        if len(pts) >= 2:
+            pxs = np.array([pt[0] for pt in pts], dtype=np.float64)
+            vals = np.array([pt[1] for pt in pts], dtype=np.float64)
+            u_vals = np.log10(vals) if mode == "log10" else vals
+            A = np.vstack([pxs, np.ones_like(pxs)]).T
+            slope, intercept = np.linalg.lstsq(A, u_vals, rcond=None)[0]
+            cal = AxisCalibration(
+                mode=mode,
+                slope=float(slope),
+                intercept=float(intercept),
+                box_min=0.0,
+                box_max=1.0,
+                method="meta_pixel_ticks",
+                matched_ticks=len(pxs),
+            )
+            cal.box_min = float(cal.px_to_val(p_start))
+            cal.box_max = float(cal.px_to_val(p_end))
+            return cal, chosen_peaks
 
     denom = p_end - p_start
     if abs(denom) < 1e-6:
@@ -1117,27 +1145,28 @@ def _calibrate_single_axis(
         )
 
     # Case 2: if explicit_limits is False (meta.json only gave ticks), try bidirectional tick-mark regression!
-    min_ticks_for_fit = 2 if (axis_spec.is_categorical or mode == "linear") else 3
-    if not axis_spec.explicit_limits and len(axis_spec.ticks) >= min_ticks_for_fit:
+    eff_descending_px = descending_px ^ axis_spec.is_reversed
+    valid_fit_ticks = [t for t in axis_spec.ticks if t > 0] if mode == "log10" else axis_spec.ticks
+    if not axis_spec.explicit_limits and len(valid_fit_ticks) >= 2:
         p_low = min(p_start, p_end)
         p_high = max(p_start, p_end)
 
         fit_out = _fit_ticks_to_peaks(
-            axis_spec.ticks,
+            valid_fit_ticks,
             out_peaks,
             p_low=p_low,
             p_high=p_high,
             mode=mode,
-            descending_px=descending_px,
+            descending_px=eff_descending_px,
             is_categorical=axis_spec.is_categorical,
         )
         fit_in = _fit_ticks_to_peaks(
-            axis_spec.ticks,
+            valid_fit_ticks,
             in_peaks,
             p_low=p_low,
             p_high=p_high,
             mode=mode,
-            descending_px=descending_px,
+            descending_px=eff_descending_px,
             is_categorical=axis_spec.is_categorical,
         )
 
@@ -1179,6 +1208,14 @@ def _calibrate_single_axis(
         v_max = float(axis_spec.ticks[-1]) + 0.5
 
     if mode == "log10":
+        if (v_min <= 0 or v_max <= 0) and warnings is not None:
+            warnings.append(
+                f"Invalid nonpositive bound(s) ({v_min}, {v_max}) on log10 axis '{axis_spec.name}'; clamped to positive fallback."
+            )
+        if v_min <= 0 and valid_fit_ticks:
+            v_min = min(valid_fit_ticks)
+        if v_max <= 0 and valid_fit_ticks:
+            v_max = max(valid_fit_ticks)
         u_min = math.log10(max(v_min, 1e-300))
         u_max = math.log10(max(v_max, 1e-300))
     else:
@@ -1234,6 +1271,7 @@ def calibrate_plot(
         out_peaks=x_out_peaks,
         in_peaks=x_in_peaks,
         descending_px=False,
+        warnings=warnings,
     )
     y_cal, y_peaks = _calibrate_single_axis(
         meta.y_axis,
@@ -1242,6 +1280,7 @@ def calibrate_plot(
         out_peaks=y_out_peaks,
         in_peaks=y_in_peaks,
         descending_px=True,
+        warnings=warnings,
     )
 
     legend_boxes = detect_legend_boxes(

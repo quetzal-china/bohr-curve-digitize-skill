@@ -389,6 +389,12 @@ def segment_series_masks(
             # Add background-ray projection match for chromatic series (recovers 1px AA yellow/cyan/pastel)
             if ray_valid[k] is not None and ray_eperp[k] is not None and ray_alpha[k] is not None:
                 r_mask = ray_valid[k].copy()
+                # For shared-color siblings (or translucent same-hue CI bands), prefer opaque core pixels
+                # (alpha >= 0.65) when core pixels exist so background-ray doesn't pull centerline into a band
+                if near_same_siblings:
+                    core_mask = r_mask & (ray_alpha[k] >= 0.65)
+                    if int(core_mask.sum()) >= 40:
+                        r_mask = core_mask
                 # Ensure pixel isn't a cleaner ray match for another distinct chromatic series
                 for j in other_indices:
                     if ray_valid[j] is not None and ray_eperp[j] is not None:
@@ -764,6 +770,248 @@ def _extract_line_series(
     return res
 
 
+def _is_dashed_linestyle(linestyle: str) -> bool:
+    ls = (linestyle or "").strip().lower()
+    return any(tok in ls for tok in ("dash", "--", "dot", ":", "-."))
+
+
+def _extract_same_color_line_pair(
+    spec_a: SeriesSpec,
+    spec_b: SeriesSpec,
+    mask: np.ndarray,
+    de_map: np.ndarray,
+    tau: float,
+    xl: int,
+    yt: int,
+    cal: CalibrationResult,
+    ref_rgb_a: tuple[int, int, int],
+    ref_rgb_b: tuple[int, int, int],
+    warns_a: list[str] | None = None,
+    warns_b: list[str] | None = None,
+) -> tuple[ExtractedSeries, ExtractedSeries]:
+    """
+    Separate two same-color (inter_d < 8.0) line series (e.g. black solid + black dashed)
+    by seeding two tracks from the longest cleanly-separated 2-run region, propagating
+    left/right with minimum-cost continuity (allowing dash gaps without track jumping),
+    and assigning the higher gap-ratio track to the dashed/dotted series.
+    """
+    roi_h, roi_w = mask.shape
+    cleaned = _remove_small_specks(mask, min_area=5)
+    col_runs = _extract_column_runs(cleaned, de_map, tau)
+    xs_sorted = sorted(col_runs.keys())
+    max_run_h = max(18, int(0.10 * roi_h))
+
+    # Find longest cleanly-separated 2-run region (vertical separation >= 4 px)
+    best_seg: list[int] = []
+    cur_seg: list[int] = []
+    for x in xs_sorted:
+        runs = col_runs[x]
+        if (
+            len(runs) == 2
+            and runs[0][1] <= max_run_h
+            and runs[1][1] <= max_run_h
+            and abs(runs[1][0] - runs[0][0]) >= 4.0
+        ):
+            if not cur_seg or (
+                x - cur_seg[-1] <= 3
+                and abs(runs[0][0] - col_runs[cur_seg[-1]][0][0]) <= 12.0
+                and abs(runs[1][0] - col_runs[cur_seg[-1]][1][0]) <= 12.0
+            ):
+                cur_seg.append(x)
+            else:
+                if len(cur_seg) > len(best_seg):
+                    best_seg = cur_seg
+                cur_seg = [x]
+        else:
+            if len(cur_seg) > len(best_seg):
+                best_seg = cur_seg
+            cur_seg = []
+    if len(cur_seg) > len(best_seg):
+        best_seg = cur_seg
+
+    if not best_seg:
+        # Fallback: pick any column with >= 2 separated runs
+        for x in xs_sorted:
+            runs = col_runs[x]
+            if len(runs) >= 2 and abs(runs[-1][0] - runs[0][0]) >= 4.0:
+                best_seg = [x]
+                break
+
+    if not best_seg:
+        # Truly single inseparable curve -> fall back to standard single-curve extractor
+        return (
+            _extract_line_series(spec_a, mask, de_map, tau, xl, yt, cal, ref_rgb_a, warns_a),
+            _extract_line_series(spec_b, mask, de_map, tau, xl, yt, cal, ref_rgb_b, warns_b),
+        )
+
+    track0: dict[int, float] = {x: col_runs[x][0][0] for x in best_seg}
+    track1: dict[int, float] = {x: col_runs[x][-1][0] for x in best_seg}
+
+    def _est_slope(hist: list[tuple[int, float]]) -> float:
+        if len(hist) < 3:
+            return 0.0
+        pts = hist[-12:]
+        hx = np.array([p[0] for p in pts], dtype=np.float64)
+        hy = np.array([p[1] for p in pts], dtype=np.float64)
+        dx = hx - hx.mean()
+        denom = float((dx * dx).sum())
+        if denom < 1e-6:
+            return 0.0
+        s = float((dx * (hy - hy.mean())).sum() / denom)
+        return max(-5.0, min(5.0, s))
+
+    def _sweep_pair(
+        indices: list[int],
+        init_h0: list[tuple[int, float]],
+        init_h1: list[tuple[int, float]],
+    ) -> None:
+        h0 = list(init_h0)
+        h1 = list(init_h1)
+        for idx in indices:
+            x = xs_sorted[idx]
+            runs = col_runs[x]
+            lx0, ly0 = h0[-1]
+            lx1, ly1 = h1[-1]
+            dx0 = float(x - lx0)
+            dx1 = float(x - lx1)
+            s0 = _est_slope(h0)
+            s1 = _est_slope(h1)
+            p0 = max(0.0, min(float(roi_h - 1), ly0 + s0 * dx0))
+            p1 = max(0.0, min(float(roi_h - 1), ly1 + s1 * dx1))
+            max_d0 = min(48.0, max(12.0, abs(dx0) * 3.0 + 10.0))
+            max_d1 = min(48.0, max(12.0, abs(dx1) * 3.0 + 10.0))
+
+            if len(runs) == 1:
+                ry = runs[0][0]
+                d0 = abs(ry - p0)
+                d1 = abs(ry - p1)
+                if abs(p0 - p1) <= 7.0 and d0 <= 9.0 and d1 <= 9.0:
+                    # Crossing region: both tracks pass through this merged run
+                    track0[x] = ry
+                    track1[x] = ry
+                    if abs(p0 - p1) > 4.0:
+                        h0.append((x, ry))
+                        h1.append((x, ry))
+                elif d0 <= d1 and d0 <= max_d0:
+                    track0[x] = ry
+                    h0.append((x, ry))
+                elif d1 < d0 and d1 <= max_d1:
+                    track1[x] = ry
+                    h1.append((x, ry))
+            else:
+                # Minimum-cost 1-to-1 assignment (allowing either track to skip during a dash gap)
+                n_r = len(runs)
+                skip0 = max_d0 + 2.0
+                skip1 = max_d1 + 2.0
+                best_cost = skip0 + skip1
+                best_assign: tuple[int | None, int | None] = (None, None)
+
+                # Option: only track0 matches
+                for i0 in range(n_r):
+                    c0 = abs(runs[i0][0] - p0)
+                    if c0 <= max_d0 and c0 + skip1 < best_cost:
+                        best_cost = c0 + skip1
+                        best_assign = (i0, None)
+                # Option: only track1 matches
+                for i1 in range(n_r):
+                    c1 = abs(runs[i1][0] - p1)
+                    if c1 <= max_d1 and skip0 + c1 < best_cost:
+                        best_cost = skip0 + c1
+                        best_assign = (None, i1)
+                # Option: both match distinct runs
+                for i0 in range(n_r):
+                    c0 = abs(runs[i0][0] - p0)
+                    if c0 > max_d0:
+                        continue
+                    for i1 in range(n_r):
+                        if i1 == i0:
+                            continue
+                        c1 = abs(runs[i1][0] - p1)
+                        if c1 > max_d1:
+                            continue
+                        if c0 + c1 < best_cost:
+                            best_cost = c0 + c1
+                            best_assign = (i0, i1)
+
+                a0, a1 = best_assign
+                if a0 is not None:
+                    track0[x] = runs[a0][0]
+                    h0.append((x, runs[a0][0]))
+                if a1 is not None:
+                    track1[x] = runs[a1][0]
+                    h1.append((x, runs[a1][0]))
+
+    right_idx = xs_sorted.index(best_seg[-1]) + 1
+    if right_idx < len(xs_sorted):
+        _sweep_pair(
+            list(range(right_idx, len(xs_sorted))),
+            sorted(track0.items())[-12:],
+            sorted(track1.items())[-12:],
+        )
+
+    left_idx = xs_sorted.index(best_seg[0]) - 1
+    if left_idx >= 0:
+        _sweep_pair(
+            list(range(left_idx, -1, -1)),
+            list(reversed(sorted(track0.items())[:12])),
+            list(reversed(sorted(track1.items())[:12])),
+        )
+
+    # Measure observed gap ratio BEFORE interpolation to assign solid vs dashed
+    def _gap_ratio(tr: dict[int, float]) -> float:
+        if len(tr) < 2:
+            return 1.0
+        xs_t = sorted(tr.keys())
+        span = max(1, xs_t[-1] - xs_t[0] + 1)
+        return max(0.0, 1.0 - float(len(tr)) / float(span))
+
+    g0 = _gap_ratio(track0)
+    g1 = _gap_ratio(track1)
+    a_dashed = _is_dashed_linestyle(spec_a.linestyle)
+    b_dashed = _is_dashed_linestyle(spec_b.linestyle)
+
+    if a_dashed and not b_dashed:
+        tr_a, tr_b = (track0, track1) if g0 >= g1 else (track1, track0)
+    elif b_dashed and not a_dashed:
+        tr_a, tr_b = (track0, track1) if g0 <= g1 else (track1, track0)
+    else:
+        tr_a, tr_b = track0, track1
+
+    def _finalize(
+        spec: SeriesSpec,
+        tr: dict[int, float],
+        ref_rgb: tuple[int, int, int],
+        extra_w: list[str] | None,
+    ) -> ExtractedSeries:
+        pts_sorted = sorted(tr.items(), key=lambda p: p[0])
+        filtered = _hampel_filter_points(pts_sorted)
+        max_gap = max(120, int(0.35 * roi_w)) if cal.legend_boxes else max(95, int(0.22 * roi_w))
+        px_roi, py_roi = _bridge_gaps_and_resample(filtered, roi_h=roi_h, max_gap_px=max_gap)
+        res = ExtractedSeries(
+            spec=spec,
+            refined_rgb=ref_rgb,
+            delta_e_threshold=tau,
+            mask_pixel_count=int(cleaned.sum()),
+            warnings=list(extra_w or []),
+        )
+        if len(px_roi) == 0:
+            res.warnings.append(f"No line pixels extracted for series '{spec.name}'")
+            return res
+        px_full = px_roi + float(xl)
+        py_full = py_roi + float(yt)
+        res.px = px_full.tolist()
+        res.py = py_full.tolist()
+        res.x = cal.x_cal.px_to_val(px_full).tolist()
+        res.y = cal.y_cal.px_to_val(py_full).tolist()
+        _compute_line_metrics(res, cleaned, xl, yt, {int(p[0]) for p in filtered})
+        return res
+
+    return (
+        _finalize(spec_a, tr_a, ref_rgb_a, warns_a),
+        _finalize(spec_b, tr_b, ref_rgb_b, warns_b),
+    )
+
+
 def _compute_line_metrics(
     res: ExtractedSeries,
     mask: np.ndarray,
@@ -862,8 +1110,12 @@ def _split_touching_bar_interval(
     falling back to uniform width splitting if needed.
     """
     bw = x1 - x0 + 1
-    if bw <= max(10, int(round(1.65 * med_w))):
-        return [(x0, x1)]
+    if med_w > 0.0:
+        if bw <= max(10, int(round(1.65 * med_w))):
+            return [(x0, x1)]
+    else:
+        if bw < 14:
+            return [(x0, x1)]
 
     # Compute per-column height from baseline
     heights = np.zeros(bw, dtype=np.float64)
@@ -882,41 +1134,74 @@ def _split_touching_bar_interval(
     splits: list[int] = []
 
     if max_h >= 8.0:
-        # 1) Look for dark internal vertical edges inside [x0+3 .. x1-3]
+        # 1) Look for dark internal vertical divider lines inside [x0+3 .. x1-3]
         bg_lum = float(np.percentile(roi_gray, 92))
-        dark_map = np.maximum(0.0, bg_lum - roi_gray)
+        bar_sub_mask = clean[:, x0 : x1 + 1]
+        bar_med_lum = float(np.median(roi_gray[:, x0 : x1 + 1][bar_sub_mask])) if bar_sub_mask.any() else bg_lum
+        divider_lum_max = min(bg_lum - 55.0, bar_med_lum - 35.0)
         edge_cols: list[int] = []
-        for i in range(3, bw - 3):
-            cx = x0 + i
-            loc_h = min(heights[max(0, i - 2)], heights[min(bw - 1, i + 2)])
-            if loc_h < 6.0:
-                continue
-            y_lo = max(0, int(round(base_ry - loc_h)))
-            y_hi = min(clean.shape[0], int(round(base_ry)))
-            if y_hi - y_lo < 5:
-                continue
-            col_dark_frac = float((dark_map[y_lo:y_hi, cx] >= 55.0).mean())
-            if col_dark_frac >= 0.65:
-                edge_cols.append(cx)
-        # Cluster adjacent dark edge columns
+        if divider_lum_max > 0.0:
+            for i in range(3, bw - 3):
+                cx = x0 + i
+                loc_h = min(heights[max(0, i - 2)], heights[min(bw - 1, i + 2)])
+                if loc_h < 6.0:
+                    continue
+                y_lo = max(0, int(round(base_ry - loc_h)))
+                y_hi = min(clean.shape[0], int(round(base_ry)))
+                if y_hi - y_lo < 5:
+                    continue
+                col_dark_frac = float((roi_gray[y_lo:y_hi, cx] <= divider_lum_max).mean())
+                if col_dark_frac >= 0.65:
+                    edge_cols.append(cx)
+        # Cluster adjacent dark edge columns (a real divider line is narrow, <= 5px wide)
         if edge_cols:
             grp = [edge_cols[0]]
             for c in edge_cols[1:]:
                 if c - grp[-1] <= 3:
                     grp.append(c)
                 else:
-                    splits.append(int(round(np.mean(grp))))
+                    if len(grp) <= 5:
+                        splits.append(int(round(np.mean(grp))))
                     grp = [c]
-            splits.append(int(round(np.mean(grp))))
+            if len(grp) <= 5:
+                splits.append(int(round(np.mean(grp))))
 
-        # 2) If no dark internal edges, look for clear vertical height valleys
+        # 2) Persistent step-changes in top-edge height separating flat plateaus of width >= 6 px
+        if not splits and bw >= 14:
+            min_plat = 6
+            i = min_plat + 1
+            while i <= bw - min_plat - 1:
+                if abs(heights[i] - heights[i - 1]) >= 4.0 or abs(heights[i + 1] - heights[i - 1]) >= 4.0:
+                    # Exclude 1px transition collar around i so anti-aliased edges don't spoil plateau flatness
+                    left_plat = heights[max(0, i - min_plat - 1) : max(1, i - 1)]
+                    right_plat = heights[min(bw - 1, i + 1) : min(bw, i + 1 + min_plat)]
+                    if len(left_plat) >= 4 and len(right_plat) >= 4:
+                        l_med = float(np.median(left_plat))
+                        r_med = float(np.median(right_plat))
+                        l_mad = float(np.median(np.abs(left_plat - l_med)))
+                        r_mad = float(np.median(np.abs(right_plat - r_med)))
+                        if l_mad <= 2.0 and r_mad <= 2.0 and abs(l_med - r_med) >= 4.0:
+                            # Snap to sharpest local gradient within [i-1 .. i+1]
+                            best_k = max(
+                                range(max(1, i - 1), min(bw, i + 2)),
+                                key=lambda k: abs(heights[k] - heights[k - 1]),
+                            )
+                            cx = x0 + best_k
+                            if not splits or cx - splits[-1] >= min_plat:
+                                splits.append(cx)
+                                i = best_k + min_plat
+                                continue
+                i += 1
+
+        # 3) If no dark internal edges or plateaus, look for clear vertical height valleys
         if not splits:
+            min_sep = max(5, int(0.45 * med_w)) if med_w >= 6.0 else 6
             for i in range(3, bw - 3):
                 left_max = float(heights[max(0, i - 4) : i].max())
                 right_max = float(heights[i + 1 : min(bw, i + 5)].max())
                 if heights[i] <= min(left_max, right_max) - max(5.0, 0.18 * max_h):
                     cx = x0 + i
-                    if not splits or cx - splits[-1] >= max(5, int(0.45 * med_w)):
+                    if not splits or cx - splits[-1] >= min_sep:
                         splits.append(cx)
 
     if splits:
@@ -925,14 +1210,14 @@ def _split_touching_bar_interval(
         for sp in splits:
             if sp - 1 >= cur + 2:
                 out.append((cur, sp - 1))
-                cur = sp + 1
+                cur = sp
         if x1 >= cur + 2:
             out.append((cur, x1))
         if len(out) >= 2:
             return out
 
-    # Fallback: uniform splitting when bw > 1.75 * med_w
-    if bw > 1.75 * med_w and med_w >= 6:
+    # Fallback: uniform splitting ONLY when med_w >= 6 from multiple intervals and bw > 1.75 * med_w
+    if med_w >= 6.0 and bw > 1.75 * med_w:
         n_sub = max(2, int(round(bw / med_w)))
         sub_w = bw / float(n_sub)
         out = []
@@ -969,7 +1254,8 @@ def _extract_bar_series(
     pb = cal.plot_box
     y_cal = cal.y_cal
 
-    if y_cal.mode == "linear" and y_cal.box_min <= 0.0 <= y_cal.box_max:
+    y_lo_box, y_hi_box = min(y_cal.box_min, y_cal.box_max), max(y_cal.box_min, y_cal.box_max)
+    if y_cal.mode == "linear" and y_lo_box <= 0.0 <= y_hi_box:
         base_val = 0.0
         base_py_full = float(np.clip(y_cal.val_to_px(0.0), pb.y_top, pb.y_bottom))
     else:
@@ -1024,11 +1310,11 @@ def _extract_bar_series(
         else:
             x += 1
 
-    # Split touching same-color bars using height valleys / dark internal vertical edges
-    if len(intervals) >= 2:
+    # Split touching same-color bars (including a single merged touching group!)
+    if len(intervals) >= 1:
         widths = [b - a + 1 for a, b in intervals]
-        med_w = float(np.median(widths))
-        if med_w >= 6.0:
+        med_w = float(np.median(widths)) if len(intervals) >= 2 else 0.0
+        if len(intervals) == 1 or med_w >= 6.0:
             split_intervals: list[tuple[int, int]] = []
             for x0, x1 in intervals:
                 split_intervals.extend(
@@ -1044,8 +1330,32 @@ def _extract_bar_series(
     for x0, x1 in intervals:
         bw = x1 - x0 + 1
 
-        # Case A: Narrow vertical stick (1 <= bw <= 4 px)
-        if bw <= 4:
+        # Classify narrow stick / lollipop stem using shaft width in the lower 30% near the base
+        shaft_w = float(bw)
+        if bw > 4:
+            sub_chk = clean[:, x0 : x1 + 1]
+            ys_chk = np.flatnonzero(sub_chk.any(axis=1))
+            if len(ys_chk) >= 4:
+                abv = ys_chk[ys_chk <= base_ry + 2.5]
+                blw = ys_chk[ys_chk >= base_ry - 2.5]
+                if len(abv) >= len(blw) and len(abv) >= 4:
+                    y_span = max(4.0, float(abv.max() - abv.min()))
+                    y_cut = float(abv.max()) - max(3.0, 0.30 * y_span)
+                    shaft_rows = abv[abv >= y_cut]
+                elif len(blw) >= 4:
+                    y_span = max(4.0, float(blw.max() - blw.min()))
+                    y_cut = float(blw.min()) + max(3.0, 0.30 * y_span)
+                    shaft_rows = blw[blw <= y_cut]
+                else:
+                    shaft_rows = np.array([], dtype=int)
+                if len(shaft_rows) >= 2:
+                    rw = sub_chk[shaft_rows, :].sum(axis=1)
+                    rw = rw[rw > 0]
+                    if len(rw) >= 2:
+                        shaft_w = float(np.median(rw))
+
+        # Case A: Narrow vertical stick or lollipop stem (shaft width near base <= 4 px)
+        if bw <= 4 or shaft_w <= 4.0:
             sub = clean[:, x0 : x1 + 1]
             row_active = sub.any(axis=1)
             ys_all = np.flatnonzero(row_active)
@@ -1119,27 +1429,35 @@ def _extract_bar_series(
                     frac = max(0.0, min(0.5, 0.5 * (1.0 - (bot_de_next - bot_de_cur) / max(10.0, tau))))
                     edge_ry = float(ye) + frac
 
-            # Lollipop marker-head check: if a wider marker head (width >= 4px) sits atop a 1-2px stem,
-            # use the marker centroid as y_top rather than the top rim!
-            if bw <= 2:
-                hx0 = max(0, int(round(center_rx)) - 6)
-                hx1 = min(w, int(round(center_rx)) + 7)
-                hy0 = max(0, ye - 2)
-                hy1 = min(h, ye + 8) if is_positive else min(h, ye + 3)
-                if not is_positive:
-                    hy0 = max(0, ye - 7)
+            # Lollipop marker-head check: if a wider marker head sits atop a thin stem (shaft_w <= 4),
+            # compute the head's 2D centroid as (x_center, y_top) rather than the top rim!
+            if shaft_w <= 4.0:
+                hx0 = max(0, min(x0, int(round(center_rx)) - 8))
+                hx1 = min(w, max(x1 + 1, int(round(center_rx)) + 9))
+                if is_positive:
+                    hy0 = max(0, ye - 2)
+                    hy1 = min(h, ye + 15)
+                else:
+                    hy0 = max(0, ye - 14)
+                    hy1 = min(h, ye + 3)
                 head_patch = clean[hy0:hy1, hx0:hx1]
                 row_widths = head_patch.sum(axis=1)
-                wide_rows = np.flatnonzero(row_widths >= 4)
+                head_min_w = max(4, int(round(shaft_w)) + 2)
+                wide_rows = np.flatnonzero(row_widths >= head_min_w)
                 if len(wide_rows) >= 2:
-                    hy_coords = (wide_rows + hy0).astype(np.float64)
-                    hw_weights = row_widths[wide_rows].astype(np.float64)
-                    edge_ry = float((hy_coords * hw_weights).sum() / float(hw_weights.sum()))
+                    head_mask = np.zeros_like(head_patch, dtype=bool)
+                    head_mask[wide_rows, :] = head_patch[wide_rows, :]
+                    hys, hxs = np.nonzero(head_mask)
+                    if len(hys) >= 4:
+                        h_des = de_map[hy0 + hys, hx0 + hxs]
+                        h_wts = np.maximum(0.05, tau - h_des)
+                        center_rx = float(((hx0 + hxs).astype(np.float64) * h_wts).sum() / float(h_wts.sum()))
+                        edge_ry = float(((hy0 + hys).astype(np.float64) * h_wts).sum() / float(h_wts.sum()))
 
             bar_px.append(center_rx + float(xl))
             bar_py.append(edge_ry + float(yt))
-            bar_w_px.append(float(bw))
-            recon[y_lo_tr : y_hi_tr + 1, x0 : x1 + 1] = True
+            bar_w_px.append(float(min(bw, max(1.0, round(shaft_w)))))
+            recon[y_lo_tr : y_hi_tr + 1, x0 : x1 + 1] |= clean[y_lo_tr : y_hi_tr + 1, x0 : x1 + 1]
             continue
 
         # Case B: Wide bar (bw >= 5 px) — solid OR hollow/outlined
@@ -1301,8 +1619,40 @@ def extract_all_series(
         roi_rgb, lab_roi, valid_roi, meta.series, prototypes, cal.bg_rgb, base_delta_e=base_delta_e
     )
 
-    results: list[ExtractedSeries] = []
+    results: list[ExtractedSeries | None] = [None] * len(meta.series)
+    handled: set[int] = set()
+
+    # Handle shared-color line sibling pairs (inter_d < 8.0) via multi-track solid/dashed separation
+    for i in range(len(meta.series)):
+        if i in handled or meta.series[i].chart_type != "line":
+            continue
+        for j in range(i + 1, len(meta.series)):
+            if j in handled or meta.series[j].chart_type != "line":
+                continue
+            if float(np.linalg.norm(prototypes[i] - prototypes[j])) < 8.0:
+                ext_i, ext_j = _extract_same_color_line_pair(
+                    meta.series[i],
+                    meta.series[j],
+                    masks[i] | masks[j],
+                    np.minimum(de_maps[i], de_maps[j]),
+                    max(thresholds[i], thresholds[j]),
+                    xl,
+                    yt,
+                    cal,
+                    lab_to_rgb_tuple(prototypes[i]),
+                    lab_to_rgb_tuple(prototypes[j]),
+                    warns_a=warn_lists[i],
+                    warns_b=warn_lists[j],
+                )
+                results[i] = ext_i
+                results[j] = ext_j
+                handled.add(i)
+                handled.add(j)
+                break
+
     for k, spec in enumerate(meta.series):
+        if k in handled:
+            continue
         ref_rgb = lab_to_rgb_tuple(prototypes[k])
         if spec.chart_type == "bar":
             ext = _extract_bar_series(
@@ -1329,6 +1679,6 @@ def extract_all_series(
                 ref_rgb,
                 extra_warnings=warn_lists[k],
             )
-        results.append(ext)
+        results[k] = ext
 
-    return results
+    return [r for r in results if r is not None]

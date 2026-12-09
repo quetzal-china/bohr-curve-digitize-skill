@@ -323,13 +323,29 @@ def run_pipeline(
 
     total_rows = _write_data_csv(best_series, csv_path)
     render_editable_svg(meta, cal, best_series, svg_path, img_shape=(rgb.shape[0], rgb.shape[1]))
-    svg_val = validate_svg(svg_path)
+    svg_val = validate_svg(
+        svg_path,
+        expected_series=[s.spec.name for s in best_series if len(s.x) > 0],
+    )
 
     warnings: list[str] = list(cal.warnings)
     if meta.unparsed_keys:
         warnings.append(f"Unparsed meta.json keys: {meta.unparsed_keys}")
     if not svg_val["compliant"]:
         warnings.append(f"SVG validation failed: {svg_val}")
+    for i in range(len(best_series)):
+        si = best_series[i]
+        for j in range(i + 1, len(best_series)):
+            sj = best_series[j]
+            if (
+                len(si.x) > 0
+                and len(si.x) == len(sj.x)
+                and np.allclose(si.x, sj.x, rtol=1e-5, atol=1e-7)
+                and np.allclose(si.y, sj.y, rtol=1e-5, atol=1e-7)
+            ):
+                warnings.append(
+                    f"Series '{si.spec.name}' and '{sj.spec.name}' have identical extracted coordinates; verify color/linestyle separation."
+                )
     for s in best_series:
         warnings.extend(s.warnings)
         if len(s.x) == 0:
@@ -393,6 +409,7 @@ def run_pipeline(
                 "ticks": meta.x_axis.ticks,
                 "tick_labels": meta.x_axis.tick_labels,
                 "is_categorical": meta.x_axis.is_categorical,
+                "is_reversed": meta.x_axis.is_reversed,
             },
             "y": {
                 "label": meta.y_axis.name,
@@ -400,6 +417,7 @@ def run_pipeline(
                 "ticks": meta.y_axis.ticks,
                 "tick_labels": meta.y_axis.tick_labels,
                 "is_categorical": meta.y_axis.is_categorical,
+                "is_reversed": meta.y_axis.is_reversed,
             },
         },
         "series": series_summary,

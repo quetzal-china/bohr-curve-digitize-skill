@@ -83,12 +83,12 @@ Read the `--diagnose` ASCII preview, printed JSON summary, and `<output_dir>/res
 3. **Metadata & Calibration audit** (from `--diagnose` and `result.json`):
    - Check `unparsed_meta_keys`: ensure no critical axis limit, scale, unit, or series color key was missed.
    - Check `plot_box.method`: if `default_margin_fallback` appears, inspect image dimensions/spines and supply `--plot-box`.
-   - Check `axes.x` / `axes.y` modes (`linear`, `log10`, `height_ratio`) and fitted tick positions vs detected peaks.
+   - Check `axes.x` / `axes.y` modes (`linear`, `log10`, `height_ratio`), tick direction (`is_reversed`, e.g., decreasing FTIR/XPS X-axis `4000 -> 400`), and fitted tick positions vs detected peaks.
 4. **SVG editability & vector integrity** (`result.json -> svg_validation`):
    - `valid_xml == true` and `compliant == true`
-   - `image_count == 0`, `text_count > 0`, `data_primitive_count > 0`
+   - `image_count == 0`, `text_count > 0`, `data_primitive_count > 0`, and `missing_series == []`
 5. **Extraction quality** (`result.json -> series` + 60×22 ASCII preview):
-   - Every expected series has `num_points > 0` (line charts: typically 40–200 points; bar/stick charts: exact bar/stick count).
+   - Every expected series has `num_points > 0` (line charts: typically 40–200 points; bar/stick charts: exact bar/stick count), and same-color sibling series (e.g. solid vs dashed) have distinct non-identical coordinates in `data.csv`.
    - `pixel_rmse <= 3.5`, `span_coverage >= 0.85` (for full-span curves), `density_coverage >= 0.70`, and `precision >= 0.75`.
    - Confirm the 60×22 ASCII preview matches the expected curve shapes/bar heights and that legend masks (`L`) do not swallow data bars or curves.
 

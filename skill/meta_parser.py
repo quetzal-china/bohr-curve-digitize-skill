@@ -218,6 +218,7 @@ class AxisSpec:
     unit: str = ""
     pixel_ticks: list[tuple[float, float]] = field(default_factory=list)  # optional (pixel, value) hints
     is_categorical: bool = False
+    is_reversed: bool = False
 
 
 @dataclass
@@ -767,27 +768,41 @@ def _parse_axis(
             limits = (lo, hi)
             explicit_limits = True
 
+    # Detect declared monotonic direction (preserve decreasing axes such as FTIR 4000 -> 400 cm^-1)
+    ticks_decreasing = (
+        (not is_categorical)
+        and len(ticks) >= 2
+        and all(ticks[i] > ticks[i + 1] for i in range(len(ticks) - 1))
+    )
+    limits_decreasing = (limits is not None) and (limits[0] > limits[1])
+    is_reversed = limits_decreasing or (limits is None and ticks_decreasing)
+
+    # Check whether height_ratio axis is percent-cued ([0, 100]) vs fraction ([0, 1])
+    percent_blob = f"{raw_mode} {unit} {label} {desc_text}".lower()
+    is_percent_cued = any(
+        tok in percent_blob for tok in ("percent", "percentage", "百分比", "百分", "%")
+    )
+
     # Fallback limits for height_ratio or from ticks
     if limits is None:
         if mode == "height_ratio":
-            # Respect explicit ticks range first (never override e.g. [0,20,40,60,80] with (0,100) just for '%')
-            if ticks and len(ticks) >= 2:
-                limits = (min(ticks), max(ticks))
-            elif "%" in unit or "%" in label or "percent" in label.lower() or "百分" in label:
-                limits = (0.0, 100.0)
+            if is_percent_cued and (not ticks or all(0.0 <= t <= 100.0 for t in ticks)):
+                limits = (100.0, 0.0) if is_reversed else (0.0, 100.0)
+            elif ticks and len(ticks) >= 2:
+                limits = (ticks[0], ticks[-1]) if ticks_decreasing else (min(ticks), max(ticks))
             else:
-                limits = (0.0, 1.0)
+                limits = (1.0, 0.0) if is_reversed else (0.0, 1.0)
             explicit_limits = True
         elif len(ticks) >= 2:
-            limits = (min(ticks), max(ticks))
+            limits = (ticks[0], ticks[-1]) if ticks_decreasing else (min(ticks), max(ticks))
             explicit_limits = False
         else:
             limits = (0.0, 1.0)
             explicit_limits = False
 
-    # Ensure ticks are sorted ascending if present
-    if ticks:
-        paired = sorted(zip(ticks, tick_labels), key=lambda p: p[0])
+    # Preserve declared monotonic order (decreasing if reversed, ascending otherwise)
+    if ticks and not is_categorical:
+        paired = sorted(zip(ticks, tick_labels), key=lambda p: p[0], reverse=is_reversed)
         ticks = [p[0] for p in paired]
         tick_labels = [p[1] for p in paired]
 
@@ -807,6 +822,7 @@ def _parse_axis(
         unit=unit,
         pixel_ticks=pixel_ticks,
         is_categorical=is_categorical,
+        is_reversed=is_reversed,
     )
 
 

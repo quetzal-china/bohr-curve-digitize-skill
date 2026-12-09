@@ -124,7 +124,7 @@ def _eval_bar_series(
 
 
 def _ensure_cases_generated() -> list[Path]:
-    if not CASES_DIR.exists() or len(list(CASES_DIR.glob("*/ground_truth.json"))) < 14:
+    if not CASES_DIR.exists() or len(list(CASES_DIR.glob("*/ground_truth.json"))) < 19:
         from synth_bench import generate_all
 
         generate_all(CASES_DIR)
@@ -178,6 +178,15 @@ def test_benchmark_case(case_dir: Path) -> None:
     if case_dir.name == "08_black_and_dashed_lines":
         for s_entry in res_json["series"]:
             assert s_entry["pixel_rmse"] < 3.5, f"False elevated pixel_rmse on dashed curve: {s_entry}"
+    if case_dir.name == "15_reversed_x_ftir":
+        assert res_json["axes"]["x"]["is_reversed"] is True
+        assert res_json["axes"]["x"]["method"] == "spine_tick_regression"
+    if case_dir.name == "17_two_tick_log_padded":
+        assert res_json["axes"]["y"]["method"] == "spine_tick_regression"
+        assert res_json["axes"]["y"]["matched_ticks"] == 2
+    if case_dir.name == "19_percent_height_ratio_no_ticks":
+        assert res_json["axes"]["y"]["mode"] == "height_ratio"
+        assert res_json["axes"]["y"]["box_max"] == pytest.approx(100.0)
 
     # 2. Verify CSV header and extracted data against Ground Truth
     header, extracted = _load_csv_by_series(csv_path)
@@ -204,8 +213,9 @@ def test_benchmark_case(case_dir: Path) -> None:
             assert m["pearson_r"] > 0.99, f"{case_dir.name}/{s_name} line corr too low: {m}"
 
     # 3. Verify SVG strict editability & real vector primitives
-    svg_val = validate_svg(svg_path)
+    svg_val = validate_svg(svg_path, expected_series=list(gt["series"].keys()))
     assert svg_val["compliant"] is True, f"SVG not compliant: {svg_val}"
+    assert svg_val["missing_series"] == []
     assert svg_val["image_count"] == 0
     assert svg_val["text_count"] >= 4
     if gt["chart_type"] == "bar":
@@ -215,6 +225,17 @@ def test_benchmark_case(case_dir: Path) -> None:
 
     # Verify all series names exist as real editable <text> nodes inside figure.svg
     svg_root = ET.fromstring(svg_path.read_text(encoding="utf-8"))
+    if case_dir.name == "15_reversed_x_ftir":
+        tick_x_pos = {
+            (el.text or "").strip(): float(el.attrib["x"])
+            for el in svg_root.iter()
+            if (el.tag.split("}", 1)[-1] == "text") and "x" in el.attrib
+        }
+        assert tick_x_pos["4000"] < tick_x_pos["400"], f"Reversed FTIR ticks not decreasing left-to-right: {tick_x_pos}"
+    if case_dir.name == "16_same_color_solid_dashed":
+        sx1, sy1 = extracted["Solid Black"]
+        sx2, sy2 = extracted["Dashed Black"]
+        assert not (len(sx1) == len(sx2) and np.allclose(sy1, sy2)), "Same-color curves produced duplicate coordinates!"
     all_texts = [
         (el.text or "").strip()
         for el in svg_root.iter()
@@ -279,12 +300,31 @@ def test_meta_parser_schema_variations(tmp_path: Path) -> None:
     assert m.x_axis.is_categorical is False
     assert m.x_axis.ticks == [0.0, 5.0, 10.0]
     assert m.y_axis.mode == "height_ratio"
-    # Must NOT override explicit ticks [0..80] with (0, 100) just because '%' is in label!
-    assert m.y_axis.limits == (0.0, 80.0)
+    # Percent-cued height_ratio with interior ticks in [0, 100] and no explicit limits maps to (0.0, 100.0)
+    assert m.y_axis.limits == (0.0, 100.0)
     assert "mystery_field" in m.unparsed_keys
     assert len(m.series) == 2
     assert m.series[0].name == "Curve One"
     assert m.series[1].is_named_color is True
+
+    # Reversed ticks (FTIR) + unticked type="percent" height_ratio
+    meta_file_rev = tmp_path / "rev_pct_meta.json"
+    meta_file_rev.write_text(
+        json.dumps(
+            {
+                "x_axis": {"ticks": [4000, 3000, 2000, 1000, 400]},
+                "y_axis": {"type": "percent"},
+                "series": [{"name": "Spec", "color": "#1f77b4"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m_rev = load_meta(meta_file_rev)
+    assert m_rev.x_axis.is_reversed is True
+    assert m_rev.x_axis.ticks == [4000.0, 3000.0, 2000.0, 1000.0, 400.0]
+    assert m_rev.x_axis.limits == (4000.0, 400.0)
+    assert m_rev.y_axis.mode == "height_ratio"
+    assert m_rev.y_axis.limits == (0.0, 100.0)
 
     # Parallel dict series + nested style + auto omitted color
     meta_file2 = tmp_path / "parallel_meta.json"

@@ -800,6 +800,247 @@ def gen_case_14_hollow_bars_and_value_labels(out_root: Path) -> Path:
     return _save_case(out_root / "14_hollow_bars_and_value_labels", fig, meta, gt, ext="png", dpi=150)
 
 
+def gen_case_15_reversed_x_ftir(out_root: Path) -> Path:
+    """Decreasing FTIR X-axis (4000 -> 400 cm^-1, ticks-only with padding) and asymmetric peaks at 3400 & 1650."""
+    _configure_fonts()
+    fig, ax = plt.subplots(figsize=(7.2, 4.6))
+    x = np.linspace(400.0, 4000.0, 360)
+    # Asymmetric transmittance spectrum: broad O-H dip at 3400, sharp C=O dip at 1650, minor C-O dip at 1080
+    y = (
+        92.0
+        - 58.0 * np.exp(-((x - 3400.0) / 170.0) ** 2)
+        - 74.0 * np.exp(-((x - 1650.0) / 65.0) ** 2)
+        - 32.0 * np.exp(-((x - 1080.0) / 90.0) ** 2)
+    )
+
+    ax.plot(x, y, color="#1f77b4", lw=2.2, label="FTIR Spectrum")
+    ax.set_xlim(4200.0, 250.0)  # Reversed & padded so ticks-only regression MUST preserve decreasing order!
+    ax.set_ylim(0.0, 100.0)
+    ax.set_xticks([4000, 3000, 2000, 1000, 400])
+    ax.set_yticks([0, 25, 50, 75, 100])
+    ax.set_xlabel("Wavenumber (cm-1)")
+    ax.set_ylabel("Transmittance (%)")
+    ax.set_title("Reversed-X FTIR Spectrum")
+    ax.grid(True, linestyle="--", alpha=0.4, color="#cccccc")
+    ax.legend(loc="lower left", frameon=True)
+    fig.tight_layout()
+
+    meta = {
+        "title": "Reversed-X FTIR Spectrum",
+        "chart_type": "line",
+        "x_axis": {
+            "label": "Wavenumber (cm-1)",
+            "type": "linear",
+            "ticks": [4000, 3000, 2000, 1000, 400],
+        },
+        "y_axis": {
+            "label": "Transmittance (%)",
+            "type": "linear",
+            "limits": [0, 100],
+            "ticks": [0, 25, 50, 75, 100],
+        },
+        "series": [
+            {"name": "FTIR Spectrum", "color": "#1f77b4", "type": "line"},
+        ],
+    }
+    gt = {
+        "case": "15_reversed_x_ftir",
+        "chart_type": "line",
+        "y_mode": "linear",
+        "series": {
+            "FTIR Spectrum": {"x": x.tolist(), "y": y.tolist()},
+        },
+    }
+    return _save_case(out_root / "15_reversed_x_ftir", fig, meta, gt, ext="png", dpi=150)
+
+
+def gen_case_16_same_color_solid_dashed(out_root: Path) -> Path:
+    """Two identical black (#000000) curves — one solid, one dashed — crossing each other."""
+    _configure_fonts()
+    fig, ax = plt.subplots(figsize=(7.2, 4.6))
+    x = np.linspace(0.0, 10.0, 240)
+    y_solid = 2.0 + 0.72 * x + 0.9 * np.sin(0.8 * x)
+    y_dashed = 9.2 - 0.62 * x + 0.8 * np.cos(0.7 * x)
+
+    ax.plot(x, y_solid, color="#000000", lw=2.2, linestyle="-", label="Solid Black")
+    ax.plot(x, y_dashed, color="#000000", lw=2.2, linestyle="--", dashes=(6, 5), label="Dashed Black")
+
+    ax.set_xlim(0.0, 10.0)
+    ax.set_ylim(0.0, 12.0)
+    ax.set_xticks([0, 2, 4, 6, 8, 10])
+    ax.set_yticks([0, 3, 6, 9, 12])
+    ax.set_xlabel("Time (min)")
+    ax.set_ylabel("Signal (V)")
+    ax.set_title("Same-Color Solid vs Dashed Crossing Curves")
+    ax.grid(True, linestyle=":", alpha=0.45, color="#c8c8c8")
+    ax.legend(loc="upper center", frameon=True)
+    fig.tight_layout()
+
+    meta = {
+        "title": "Same-Color Solid vs Dashed Crossing Curves",
+        "chart_type": "line",
+        "x_axis": {"label": "Time (min)", "limits": [0, 10], "ticks": [0, 2, 4, 6, 8, 10]},
+        "y_axis": {"label": "Signal (V)", "limits": [0, 12], "ticks": [0, 3, 6, 9, 12]},
+        "series": [
+            {"name": "Solid Black", "color": "#000000", "type": "line", "linestyle": "solid"},
+            {"name": "Dashed Black", "color": "#000000", "type": "line", "linestyle": "dashed"},
+        ],
+    }
+    gt = {
+        "case": "16_same_color_solid_dashed",
+        "chart_type": "line",
+        "y_mode": "linear",
+        "series": {
+            "Solid Black": {"x": x.tolist(), "y": y_solid.tolist()},
+            "Dashed Black": {"x": x.tolist(), "y": y_dashed.tolist()},
+        },
+    }
+    return _save_case(out_root / "16_same_color_solid_dashed", fig, meta, gt, ext="png", dpi=150)
+
+
+def gen_case_17_two_tick_log_padded(out_root: Path) -> Path:
+    """Semi-log Y axis with true limits [0.5, 20] and only 2 interior labeled major ticks [1, 10] + minor ticks."""
+    from matplotlib.ticker import LogLocator
+
+    _configure_fonts()
+    fig, ax = plt.subplots(figsize=(7.0, 4.6))
+    x = np.linspace(0.0, 40.0, 220)
+    y1 = 0.75 * np.exp(0.072 * x)
+    y2 = 14.0 * np.exp(-0.068 * x) + 0.45
+
+    ax.semilogy(x, y1, color="#1f77b4", lw=2.2, label="Growth")
+    ax.semilogy(x, y2, color="#d62728", lw=2.2, label="Decay")
+
+    ax.set_xlim(0.0, 40.0)
+    ax.set_ylim(0.5, 20.0)
+    ax.set_xticks([0, 10, 20, 30, 40])
+    ax.set_yticks([1.0, 10.0])
+    ax.yaxis.set_minor_locator(LogLocator(base=10.0, subs=np.arange(2, 10) * 0.1, numticks=40))
+    ax.tick_params(axis="y", which="major", length=6, width=1.2)
+    ax.tick_params(axis="y", which="minor", length=3, width=0.8)
+    ax.set_xlabel("Dose (Gy)")
+    ax.set_ylabel("Response (a.u.)")
+    ax.set_title("2-Tick Padded Semi-Log Y Axis")
+    ax.legend(loc="lower center", frameon=True)
+    fig.tight_layout()
+
+    # Intentionally omit y_axis limits and give only 2 interior major ticks [1, 10]!
+    meta = {
+        "title": "2-Tick Padded Semi-Log Y Axis",
+        "chart_type": "line",
+        "x_axis": {"label": "Dose (Gy)", "limits": [0, 40], "ticks": [0, 10, 20, 30, 40]},
+        "y_axis": {"label": "Response (a.u.)", "type": "log10", "ticks": [1, 10]},
+        "series": [
+            {"name": "Growth", "color": "#1f77b4", "type": "line"},
+            {"name": "Decay", "color": "#d62728", "type": "line"},
+        ],
+    }
+    gt = {
+        "case": "17_two_tick_log_padded",
+        "chart_type": "line",
+        "y_mode": "log10",
+        "series": {
+            "Growth": {"x": x.tolist(), "y": y1.tolist()},
+            "Decay": {"x": x.tolist(), "y": y2.tolist()},
+        },
+    }
+    return _save_case(out_root / "17_two_tick_log_padded", fig, meta, gt, ext="png", dpi=150)
+
+
+def gen_case_18_touching_bars_and_lollipop_stem(out_root: Path) -> Path:
+    """Touching same-color bars (width=1.0, 1 merged horizontal interval, 5 heights) + plt.stem lollipop sticks with circular heads."""
+    _configure_fonts()
+    fig, ax = plt.subplots(figsize=(7.6, 4.6))
+
+    # Sub-check (a): 5 touching same-color bars with width=1.0 (1 merged horizontal interval)
+    bx = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+    by = np.array([24.0, 52.0, 78.0, 41.0, 66.0])
+    ax.bar(bx, by, width=1.0, color="#2b8cbe", edgecolor="none", label="Touching Bars")
+
+    # Sub-check (b): 5 plt.stem lollipop sticks with circular marker heads
+    sx = np.array([7.0, 8.0, 9.0, 10.0, 11.0])
+    sy = np.array([32.0, 68.0, 48.0, 84.0, 56.0])
+    markerline, stemlines, _ = ax.stem(sx, sy, linefmt="-", markerfmt="o", basefmt=" ", label="Lollipop Stems")
+    plt.setp(stemlines, color="#d62728", linewidth=1.6)
+    plt.setp(markerline, color="#d62728", markersize=7.0)
+
+    ax.set_xlim(0.0, 12.0)
+    ax.set_ylim(0.0, 100.0)
+    ax.set_xticks([1, 3, 5, 7, 9, 11])
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
+    ax.set_xlabel("Channel Index")
+    ax.set_ylabel("Amplitude")
+    ax.set_title("Touching Bars & Lollipop Stems")
+    ax.grid(axis="y", linestyle="--", alpha=0.35, color="#cccccc")
+    ax.set_axisbelow(True)
+    ax.legend(loc="upper left", frameon=True)
+    fig.tight_layout()
+
+    meta = {
+        "title": "Touching Bars & Lollipop Stems",
+        "chart_type": "bar",
+        "x_axis": {"label": "Channel Index", "limits": [0, 12], "ticks": [1, 3, 5, 7, 9, 11]},
+        "y_axis": {"label": "Amplitude", "limits": [0, 100], "ticks": [0, 20, 40, 60, 80, 100]},
+        "series": [
+            {"name": "Touching Bars", "color": "#2b8cbe", "type": "bar"},
+            {"name": "Lollipop Stems", "color": "#d62728", "type": "stem"},
+        ],
+    }
+    gt = {
+        "case": "18_touching_bars_and_lollipop_stem",
+        "chart_type": "bar",
+        "y_mode": "linear",
+        "series": {
+            "Touching Bars": {"x": bx.tolist(), "y": by.tolist()},
+            "Lollipop Stems": {"x": sx.tolist(), "y": sy.tolist()},
+        },
+    }
+    return _save_case(out_root / "18_touching_bars_and_lollipop_stem", fig, meta, gt, ext="png", dpi=150)
+
+
+def gen_case_19_percent_height_ratio_no_ticks(out_root: Path) -> Path:
+    """Height-ratio Y-axis with type='percent', NO ticks, and empty label/unit — must recover [0, 100] scale."""
+    _configure_fonts()
+    fig, ax = plt.subplots(figsize=(7.0, 4.5))
+    x = np.linspace(0.0, 100.0, 220)
+    y1 = 18.0 + 64.0 * np.exp(-((x - 38.0) / 18.0) ** 2) + 10.0 * np.sin(x / 16.0)
+    y2 = 22.0 + 55.0 * np.exp(-((x - 68.0) / 20.0) ** 2)
+
+    ax.plot(x, y1, color="#0072b2", lw=2.3, label="Curve Alpha")
+    ax.plot(x, y2, color="#e69f00", lw=2.3, label="Curve Beta")
+
+    ax.set_xlim(0.0, 100.0)
+    ax.set_ylim(0.0, 100.0)
+    ax.set_xticks([0, 25, 50, 75, 100])
+    ax.set_yticks([])  # No Y ticks
+    ax.set_xlabel("Position (mm)")
+    ax.set_title("Unticked Percent Height-Ratio Plot")
+    ax.legend(loc="upper right", frameon=True)
+    fig.tight_layout()
+
+    # Deliberately type="percent", NO ticks, empty label, empty unit!
+    meta = {
+        "title": "Unticked Percent Height-Ratio Plot",
+        "chart_type": "line",
+        "x_axis": {"label": "Position (mm)", "limits": [0, 100], "ticks": [0, 25, 50, 75, 100]},
+        "y_axis": {"type": "percent"},
+        "series": [
+            {"name": "Curve Alpha", "color": "#0072b2", "type": "line"},
+            {"name": "Curve Beta", "color": "#e69f00", "type": "line"},
+        ],
+    }
+    gt = {
+        "case": "19_percent_height_ratio_no_ticks",
+        "chart_type": "line",
+        "y_mode": "height_ratio",
+        "series": {
+            "Curve Alpha": {"x": x.tolist(), "y": y1.tolist()},
+            "Curve Beta": {"x": x.tolist(), "y": y2.tolist()},
+        },
+    }
+    return _save_case(out_root / "19_percent_height_ratio_no_ticks", fig, meta, gt, ext="png", dpi=150)
+
+
 def generate_all(out_root: Path) -> list[Path]:
     generators = [
         gen_case_01_linear_multi_crossing,
@@ -816,6 +1057,11 @@ def generate_all(out_root: Path) -> list[Path]:
         gen_case_12_thin_yellow_1px_and_sharp_peak,
         gen_case_13_tinted_grid_and_float_colors,
         gen_case_14_hollow_bars_and_value_labels,
+        gen_case_15_reversed_x_ftir,
+        gen_case_16_same_color_solid_dashed,
+        gen_case_17_two_tick_log_padded,
+        gen_case_18_touching_bars_and_lollipop_stem,
+        gen_case_19_percent_height_ratio_no_ticks,
     ]
     paths = []
     for gen in generators:

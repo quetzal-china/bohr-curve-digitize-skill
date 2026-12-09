@@ -68,14 +68,16 @@ def _resolve_ticks(axis_spec: AxisSpec, cal: AxisCalibration) -> list[tuple[floa
             return pairs
 
     # Generate sensible automatic ticks if none provided in meta.json
+    lo, hi = min(cal.box_min, cal.box_max), max(cal.box_min, cal.box_max)
     if cal.mode == "log10":
-        e_lo = int(math.ceil(math.log10(max(cal.box_min, 1e-300)) - 1e-6))
-        e_hi = int(math.floor(math.log10(max(cal.box_max, 1e-300)) + 1e-6))
+        e_lo = int(math.ceil(math.log10(max(lo, 1e-300)) - 1e-6))
+        e_hi = int(math.floor(math.log10(max(hi, 1e-300)) + 1e-6))
         if e_hi >= e_lo:
-            return [(10.0 ** e, f"1e{e}" if abs(e) >= 3 else _fmt_num(10.0 ** e)) for e in range(e_lo, e_hi + 1)]
+            exps = range(e_hi, e_lo - 1, -1) if cal.box_min > cal.box_max else range(e_lo, e_hi + 1)
+            return [(10.0 ** e, f"1e{e}" if abs(e) >= 3 else _fmt_num(10.0 ** e)) for e in exps]
         return [(cal.box_min, _fmt_num(cal.box_min)), (cal.box_max, _fmt_num(cal.box_max))]
 
-    # Linear or height_ratio: 5 evenly spaced ticks
+    # Linear or height_ratio: 5 evenly spaced ticks (preserving direction)
     vals = np.linspace(cal.box_min, cal.box_max, 5)
     return [(float(v), _fmt_num(float(v))) for v in vals]
 
@@ -241,7 +243,11 @@ def render_editable_svg(
     has_neg_bars = any(
         s.spec.chart_type == "bar" and any(v < 0 for v in s.y) for s in series_list
     )
-    if has_neg_bars and cal.y_cal.mode == "linear" and cal.y_cal.box_min < 0 < cal.y_cal.box_max:
+    if (
+        has_neg_bars
+        and cal.y_cal.mode == "linear"
+        and min(cal.y_cal.box_min, cal.y_cal.box_max) < 0 < max(cal.y_cal.box_min, cal.y_cal.box_max)
+    ):
         y0_svg = map_y_val(0.0)
         lines.append(
             f'  <line id="zero-baseline" x1="{plot_x:.2f}" y1="{y0_svg:.2f}" '
@@ -339,18 +345,26 @@ def render_editable_svg(
                 f'text-anchor="middle">{escape(lbl)}</text>'
             )
 
-    # Render Y ticks (if height_ratio had no explicit ticks in meta, still render clean ratio reference ticks)
+    # Render Y ticks: if height_ratio had no ticks declared in meta.json, emit subtle tick marks
+    # without inventing conflicting scale numbers (while keeping the editable Y-axis label).
+    y_unticked_ratio = (meta.y_axis.mode == "height_ratio") and (not meta.y_axis.ticks)
     for yv, lbl in y_ticks:
         sy = map_y_val(yv)
         if plot_y - 2.0 <= sy <= plot_y + plot_h + 2.0:
-            lines.append(
-                f'    <line x1="{plot_x - 6.0:.2f}" y1="{sy:.2f}" '
-                f'x2="{plot_x:.2f}" y2="{sy:.2f}" stroke="#1f2328" stroke-width="1.2"/>'
-            )
-            lines.append(
-                f'    <text x="{plot_x - 10.0:.2f}" y="{sy + 4.0:.2f}" '
-                f'text-anchor="end">{escape(lbl)}</text>'
-            )
+            if y_unticked_ratio:
+                lines.append(
+                    f'    <line x1="{plot_x - 4.0:.2f}" y1="{sy:.2f}" '
+                    f'x2="{plot_x:.2f}" y2="{sy:.2f}" stroke="#8c959f" stroke-width="0.9"/>'
+                )
+            else:
+                lines.append(
+                    f'    <line x1="{plot_x - 6.0:.2f}" y1="{sy:.2f}" '
+                    f'x2="{plot_x:.2f}" y2="{sy:.2f}" stroke="#1f2328" stroke-width="1.2"/>'
+                )
+                lines.append(
+                    f'    <text x="{plot_x - 10.0:.2f}" y="{sy + 4.0:.2f}" '
+                    f'text-anchor="end">{escape(lbl)}</text>'
+                )
     lines.append("  </g>")
 
     # Axis labels & chart title (all real editable <text> elements)
@@ -421,13 +435,17 @@ def render_editable_svg(
     return out_path
 
 
-def validate_svg(svg_path: str | Path) -> dict[str, Any]:
+def validate_svg(
+    svg_path: str | Path,
+    expected_series: list[str] | None = None,
+) -> dict[str, Any]:
     """
     Parse generated SVG XML and verify strict compliance:
       - Valid XML
       - Zero <image> elements (no embedded raster)
       - Editable <text> elements present
       - Real vector primitives (<path> / <rect>) inside data-series group
+      - Per-series primitive presence (every expected non-empty series has >= 1 vector primitive)
       - No NaN / Inf coordinates
     """
     text = Path(svg_path).read_text(encoding="utf-8")
@@ -447,6 +465,7 @@ def validate_svg(svg_path: str | Path) -> dict[str, Any]:
     text_count = 0
     data_path_count = 0
     data_rect_count = 0
+    series_primitives: dict[str, int] = {}
 
     for elem in root.iter():
         t = strip_ns(elem.tag)
@@ -459,18 +478,38 @@ def validate_svg(svg_path: str | Path) -> dict[str, Any]:
             if k in geom_attrs and nan_inf_re.search(v):
                 has_nan_inf = True
 
-    # Count vector primitives specifically inside id="data-series"
+    # Count vector primitives overall and per-series inside id="data-series"
     for elem in root.iter():
         if elem.attrib.get("id") == "data-series":
-            for child in elem.iter():
-                ct = strip_ns(child.tag)
-                if ct == "path" and child.attrib.get("d"):
-                    data_path_count += 1
-                elif ct == "rect":
-                    data_rect_count += 1
+            for child in elem:
+                if strip_ns(child.tag) == "g" and "data-series" in child.attrib:
+                    s_name = child.attrib["data-series"]
+                    s_cnt = 0
+                    for prim in child.iter():
+                        pt = strip_ns(prim.tag)
+                        if pt == "path" and prim.attrib.get("d"):
+                            data_path_count += 1
+                            s_cnt += 1
+                        elif pt == "rect":
+                            data_rect_count += 1
+                            s_cnt += 1
+                    series_primitives[s_name] = s_cnt
+            break
+
+    missing_series: list[str] = []
+    if expected_series is not None:
+        for s_name in expected_series:
+            if series_primitives.get(s_name, 0) < 1:
+                missing_series.append(s_name)
 
     data_prim_count = data_path_count + data_rect_count
-    valid = (image_count == 0) and (text_count > 0) and (data_prim_count > 0) and (not has_nan_inf)
+    valid = (
+        (image_count == 0)
+        and (text_count > 0)
+        and (data_prim_count > 0)
+        and (not has_nan_inf)
+        and (len(missing_series) == 0)
+    )
 
     return {
         "valid_xml": True,
@@ -480,6 +519,8 @@ def validate_svg(svg_path: str | Path) -> dict[str, Any]:
         "data_path_count": data_path_count,
         "data_rect_count": data_rect_count,
         "data_primitive_count": data_prim_count,
+        "series_primitives": series_primitives,
+        "missing_series": missing_series,
         "has_nan_inf": has_nan_inf,
     }
 
