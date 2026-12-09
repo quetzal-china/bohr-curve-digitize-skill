@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """
-CIE Lab perceptual color separation and dual-mode (line & vertical bar) data extraction engine.
+CIE Lab + Background-Ray perceptual color separation and dual-mode (line & vertical bar/stick) extraction engine.
 
 Key features:
   - True CIE Lab (L* in [0,100], a*,b* in [-127,127]) nearest-target assignment
+  - Background-ray projection matching R_k(alpha) = W + alpha*(S_k - W) for 1px anti-aliased yellow/cyan/pastel lines
   - Competing background / gridline / neutral-text anchors prevent grid & axis contamination
   - Adaptive color prototype snapping (handles generic color names like 'blue'/'red' and JPEG shift)
-  - Bidirectional momentum-guided line tracker with crossing & dashed-line gap bridging
-  - Vertical bar extractor supporting single, grouped, and positive/negative bars with median interior height
+  - Same-color multi-series safety, black-curve retry responsiveness, dotted-line speck preservation
+  - Bidirectional momentum-guided line tracker with sharp-peak & legend/dashed gap bridging
+  - Vertical bar & thin stick (1-3px) extractor supporting hollow/outlined bars, lollipop heads, and touching bars
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Any
 
 import numpy as np
 
@@ -42,6 +43,8 @@ class ExtractedSeries:
     mask_pixel_count: int = 0
     pixel_rmse: float = 0.0
     coverage: float = 0.0
+    span_coverage: float = 0.0
+    density_coverage: float = 0.0
     precision: float = 0.0
     warnings: list[str] = field(default_factory=list)
 
@@ -102,8 +105,8 @@ def _hue_diff_deg(a1: np.ndarray, b1: np.ndarray, a2: float, b2: float) -> np.nd
 def _build_roi_masks(
     rgb_shape: tuple[int, int],
     cal: CalibrationResult,
-    inset_x: int = 2,
-    inset_y: int = 2,
+    inset_x: int = 1,
+    inset_y: int = 1,
 ) -> tuple[int, int, int, int, np.ndarray]:
     """
     Build valid extraction ROI bounds (xl, xr, yt, yb) and boolean mask [H_roi, W_roi]
@@ -146,7 +149,6 @@ def _refine_series_prototypes(
         return []
 
     chroma_roi = np.sqrt(lab_roi[:, :, 1] ** 2 + lab_roi[:, :, 2] ** 2)
-    # Compute distance of every ROI pixel to every nominal series Lab
     dists = np.stack(
         [np.linalg.norm(lab_roi - nl[None, None, :], axis=2) for nl in nom_labs], axis=2
     )  # [H, W, K]
@@ -156,13 +158,11 @@ def _refine_series_prototypes(
     for k, spec in enumerate(series):
         nl = nom_labs[k]
         if spec.color_omitted:
-            # Color was omitted in meta.json: auto-detect dominant non-background foreground color
             chrom_mask = valid_roi & (chroma_roi >= 20.0)
             if int(chrom_mask.sum()) >= 25:
                 pts = lab_roi[chrom_mask]
                 c_pts = chroma_roi[chrom_mask]
                 hues = (np.degrees(np.arctan2(pts[:, 2], pts[:, 1])) + 360.0) % 360.0
-                # Pick dominant 15-degree hue bin
                 bins = np.floor(hues / 15.0).astype(int) % 24
                 dom_bin = int(np.argmax(np.bincount(bins, minlength=24)))
                 dom_hue = dom_bin * 15.0 + 7.5
@@ -174,7 +174,6 @@ def _refine_series_prototypes(
                     core = cluster[c_cluster >= np.percentile(c_cluster, 55)]
                     refined.append(np.median(core, axis=0).astype(np.float32))
                     continue
-            # Fallback for achromatic (black/dark gray) single-series plots
             dark_mask = valid_roi & (chroma_roi < 15.0) & (lab_roi[:, :, 0] < 45.0)
             if int(dark_mask.sum()) >= 25:
                 refined.append(np.median(lab_roi[dark_mask], axis=0).astype(np.float32))
@@ -184,7 +183,6 @@ def _refine_series_prototypes(
 
         nom_c = float(math.hypot(float(nl[1]), float(nl[2])))
         if nom_c < 14.0:
-            # Achromatic (black / gray): keep nominal or gently adapt dark neutral pixels
             if nl[0] < 35.0:
                 cand = valid_roi & (chroma_roi < 12.0) & (lab_roi[:, :, 0] < 45.0)
                 if int(cand.sum()) >= 30:
@@ -202,13 +200,14 @@ def _refine_series_prototypes(
         strict_count = int(strict_mask.sum())
 
         if (not spec.is_named_color) and strict_count >= 40:
-            # Exact hex matched well — refine slightly to core high-chroma median (absorbs JPEG shift)
             pts = lab_roi[strict_mask]
             c_pts = chroma_roi[strict_mask]
             core = pts[c_pts >= np.percentile(c_pts, 55)]
             refined.append(np.median(core, axis=0).astype(np.float32))
+        elif not spec.is_named_color:
+            # Exact hex/RGB provided (e.g. 1px yellow/cyan curve with few pure core pixels): trust exact prototype
+            refined.append(nl.astype(np.float32))
         else:
-            # Generic color name (e.g. 'blue') or color shift — search broader hue cone
             hd = _hue_diff_deg(lab_roi[:, :, 1], lab_roi[:, :, 2], float(nl[1]), float(nl[2]))
             broad = (
                 valid_roi
@@ -229,25 +228,30 @@ def _refine_series_prototypes(
 
 
 def segment_series_masks(
+    roi_rgb: np.ndarray,
     lab_roi: np.ndarray,
     valid_roi: np.ndarray,
     series: list[SeriesSpec],
     prototypes: list[np.ndarray],
     bg_rgb: tuple[int, int, int],
     base_delta_e: float = 28.0,
-) -> tuple[list[np.ndarray], list[np.ndarray], list[float]]:
+) -> tuple[list[np.ndarray], list[np.ndarray], list[float], list[list[str]]]:
     """
-    Assign ROI pixels to series via CIE Lab Nearest-Target Assignment with competing background anchors.
-    Returns (masks, delta_e_maps, thresholds) for each series.
+    Assign ROI pixels to series via CIE Lab Nearest-Target Assignment PLUS Background-Ray Projection
+    (R_k(alpha) = W + alpha*(S_k - W)) so 1px anti-aliased yellow/cyan/pastel lines are not stolen
+    by white/light-gray background anchors.
+    Returns (masks, delta_e_maps, thresholds, per_series_warnings).
     """
     h, w = lab_roi.shape[:2]
     k_count = len(series)
     if k_count == 0:
-        return [], [], []
+        return [], [], [], []
 
     bg_lab = rgb_tuple_to_lab(bg_rgb)
+    bg_rgb_f = np.array(bg_rgb, dtype=np.float32)
+    rgb_f = roi_rgb.astype(np.float32)
+    chroma_roi = np.sqrt(lab_roi[:, :, 1] ** 2 + lab_roi[:, :, 2] ** 2)
 
-    # Check if any series is dark neutral (black/dark gray) or mid gray
     has_dark_neutral = any(
         math.hypot(float(p[1]), float(p[2])) < 14.0 and float(p[0]) < 45.0 for p in prototypes
     )
@@ -256,14 +260,14 @@ def segment_series_masks(
         for p in prototypes
     )
 
-    # Competing background & gridline anchors
     anchors: list[np.ndarray] = [bg_lab]
-    # Light-gray gridline anchors
+    # Also add pure white anchor when background is tinted (e.g. seaborn darkgrid white gridlines!)
+    if float(np.linalg.norm(bg_rgb_f - np.array([255.0, 255.0, 255.0], dtype=np.float32))) > 10.0:
+        anchors.append(rgb_tuple_to_lab((255, 255, 255)))
     for lum in (96.0, 91.0, 86.0, 80.0, 72.0):
         if has_mid_gray and lum <= 82.0:
             continue
         anchors.append(np.array([lum, 0.0, 0.0], dtype=np.float32))
-    # Dark neutral anchors absorb black text, ticks, and zero-lines when NO series is black!
     if not has_dark_neutral:
         for lum in (0.0, 14.0, 28.0, 44.0, 58.0):
             if has_mid_gray and lum >= 44.0:
@@ -278,57 +282,142 @@ def segment_series_masks(
     nearest = np.argmin(all_dists, axis=2)
     min_anchor_dist = np.min(all_dists[:, :, k_count:], axis=2)
 
-    masks: list[np.ndarray] = []
-    de_maps: list[np.ndarray] = []
-    thresholds: list[float] = []
+    # Precompute background-ray projections for chromatic series: R_k(alpha) = W + alpha*(S_k - W)
+    # This recovers 1px anti-aliased yellow, cyan, and pastel lines that blend strongly with background W.
+    ray_eperp: list[np.ndarray | None] = [None] * k_count
+    ray_alpha: list[np.ndarray | None] = [None] * k_count
+    ray_valid: list[np.ndarray | None] = [None] * k_count
+    pw_diff = rgb_f - bg_rgb_f[None, None, :]  # [H, W, 3]
 
     for k in range(k_count):
         pk = prototypes[k]
-        # Adapt threshold if another series is close in Lab space
+        pk_chroma = math.hypot(float(pk[1]), float(pk[2]))
+        if pk_chroma < 16.0:
+            continue
+        sk_rgb = np.array(lab_to_rgb_tuple(pk), dtype=np.float32)
+        d_vec = sk_rgb - bg_rgb_f
+        d_norm2 = float(np.dot(d_vec, d_vec))
+        if d_norm2 < 400.0:
+            continue
+        d_norm = math.sqrt(d_norm2)
+        alpha = np.tensordot(pw_diff, d_vec, axes=([-1], [0])) / d_norm2
+        proj = alpha[:, :, None] * d_vec[None, None, :]
+        eperp = np.linalg.norm(pw_diff - proj, axis=2)
+        hd = _hue_diff_deg(lab_roi[:, :, 1], lab_roi[:, :, 2], float(pk[1]), float(pk[2]))
+        eperp_tol = min(26.0, max(14.0, 0.14 * d_norm))
+        r_ok = (
+            valid_roi
+            & (alpha >= 0.18)
+            & (alpha <= 1.20)
+            & (eperp <= eperp_tol)
+            & (chroma_roi >= 8.0)
+            & (hd <= 25.0)
+        )
+        ray_eperp[k] = eperp
+        ray_alpha[k] = alpha
+        ray_valid[k] = r_ok
+
+    masks: list[np.ndarray] = []
+    de_maps: list[np.ndarray] = []
+    thresholds: list[float] = []
+    warn_lists: list[list[str]] = [[] for _ in range(k_count)]
+
+    for k in range(k_count):
+        pk = prototypes[k]
         tau = float(base_delta_e)
+        near_same_siblings: set[int] = set()
         for j in range(k_count):
             if j == k:
                 continue
             inter_d = float(np.linalg.norm(pk - prototypes[j]))
-            tau = min(tau, max(12.0, 0.58 * inter_d))
+            if inter_d < 8.0:
+                # Same-color multi-series safety: do NOT clamp tau or empty both series!
+                near_same_siblings.add(j)
+            else:
+                tau = min(tau, max(12.0, 0.58 * inter_d))
 
-        # Tighter luminance gate for black series so medium-gray gridlines don't bleed in
+        if near_same_siblings:
+            sib_names = ", ".join(f"'{series[j].name}'" for j in sorted(near_same_siblings))
+            warn_lists[k].append(
+                f"Series '{series[k].name}' has near-identical color to {sib_names}; shared color extraction used."
+            )
+
         is_black = math.hypot(float(pk[1]), float(pk[2])) < 14.0 and float(pk[0]) < 35.0
-        if is_black:
-            tau = min(tau, 32.0)
+        # Do NOT hard-cap is_black at tau <= 32.0 when base_delta_e > 32.0; relax L cap when base_delta_e >= 36.0
+        de_k = all_dists[:, :, k].copy()
 
-        de_k = all_dists[:, :, k]
-        # Pixel belongs to series k if it's nearest among all series+anchors AND within tau
-        # Allow a tiny 2.0-unit advantage over background anchors for thin anti-aliased lines
-        if is_black:
-            mask_k = (
-                valid_roi
-                & (nearest == k)
-                & (de_k <= tau)
-                & (lab_roi[:, :, 0] <= 55.0)
-            )
+        # Competing distinct-color series distance (exclude near-identical color siblings)
+        other_indices = [j for j in range(k_count) if j != k and j not in near_same_siblings]
+        if other_indices:
+            other_series_min = np.min(all_dists[:, :, other_indices], axis=2)
         else:
-            # Must be closer to series k than any other series AND closer than bg anchors (+2 tolerance)
-            other_series_min = (
-                np.min(np.delete(all_dists[:, :, :k_count], k, axis=2), axis=2)
-                if k_count > 1
-                else np.full((h, w), 999.0, dtype=np.float32)
-            )
-            mask_k = (
+            other_series_min = np.full((h, w), 999.0, dtype=np.float32)
+
+        if is_black:
+            l_cap = 72.0 if base_delta_e >= 36.0 else 55.0
+            if near_same_siblings:
+                mask_k = (
+                    valid_roi
+                    & (de_k <= tau)
+                    & (de_k <= other_series_min)
+                    & (de_k <= min_anchor_dist + 1.5)
+                    & (lab_roi[:, :, 0] <= l_cap)
+                )
+            else:
+                mask_k = (
+                    valid_roi
+                    & (nearest == k)
+                    & (de_k <= tau)
+                    & (lab_roi[:, :, 0] <= l_cap)
+                )
+            # Keep 2px spine inset for dark-neutral/black series so dark plot spines don't bleed in
+            if h > 4 and w > 4:
+                mask_k[0, :] = False
+                mask_k[-1, :] = False
+                mask_k[:, 0] = False
+                mask_k[:, -1] = False
+        else:
+            cmp_other = (de_k <= other_series_min) if near_same_siblings else (de_k < other_series_min)
+            lab_match = (
                 valid_roi
                 & (de_k <= tau)
-                & (de_k < other_series_min)
+                & cmp_other
                 & (de_k <= min_anchor_dist + 1.5)
             )
+            mask_k = lab_match
+
+            # Add background-ray projection match for chromatic series (recovers 1px AA yellow/cyan/pastel)
+            if ray_valid[k] is not None and ray_eperp[k] is not None and ray_alpha[k] is not None:
+                r_mask = ray_valid[k].copy()
+                # Ensure pixel isn't a cleaner ray match for another distinct chromatic series
+                for j in other_indices:
+                    if ray_valid[j] is not None and ray_eperp[j] is not None:
+                        r_mask &= (~ray_valid[j]) | (ray_eperp[k] < ray_eperp[j])
+                # Also ensure pixel isn't much closer in Lab to another distinct series
+                r_mask &= de_k <= other_series_min + 2.0
+                ray_only = r_mask & (~lab_match)
+                if ray_only.any():
+                    mask_k = mask_k | ray_only
+                    # Assign clean effective de_k for sub-pixel centroid weighting (core alpha~1 gets lowest de)
+                    eff_de = np.clip(
+                        (1.0 - np.clip(ray_alpha[k], 0.0, 1.0)) * tau * 0.75 + ray_eperp[k] * 0.35,
+                        0.0,
+                        tau * 0.95,
+                    )
+                    de_k = np.where(ray_only, np.minimum(de_k, eff_de), de_k)
 
         masks.append(mask_k)
         de_maps.append(de_k)
         thresholds.append(tau)
 
-    return masks, de_maps, thresholds
+    return masks, de_maps, thresholds, warn_lists
 
 
 def _remove_small_specks(mask: np.ndarray, min_area: int = 5) -> np.ndarray:
+    """
+    Remove isolated noise specks while preserving dotted / dash-dot curves.
+    Small specks that have another foreground neighbor within dx <= 14, dy <= 8 are kept!
+    """
     b = mask.astype(bool)
     if not b.any():
         return b
@@ -337,11 +426,30 @@ def _remove_small_specks(mask: np.ndarray, min_area: int = 5) -> np.ndarray:
         if n_fg <= 0:
             return b
         areas = np.bincount(labels.ravel())[1:]
-        # Keep small dots if the entire series consists of tiny dotted markers
         if int(areas.max()) < 16:
             return b
+
         keep = np.zeros(n_fg + 1, dtype=bool)
         keep[1:] = areas >= min_area
+
+        # Check small components for horizontal neighbors within dx <= 14, dy <= 8 (dotted/dash-dot lines)
+        small_ids = np.flatnonzero(areas < min_area) + 1
+        if len(small_ids) > 0:
+            slices = _ndi.find_objects(labels)
+            h, w = b.shape
+            for cid in small_ids.tolist():
+                sl = slices[cid - 1]
+                if sl is None:
+                    continue
+                sy, sx = sl
+                y0 = max(0, sy.start - 8)
+                y1 = min(h, sy.stop + 8)
+                x0 = max(0, sx.start - 14)
+                x1 = min(w, sx.stop + 14)
+                patch = labels[y0:y1, x0:x1]
+                if np.any((patch > 0) & (patch != cid)):
+                    keep[cid] = True
+
         return keep[labels]
     return b
 
@@ -350,20 +458,19 @@ def _extract_column_runs(
     mask: np.ndarray,
     de_map: np.ndarray,
     tau: float,
-) -> dict[int, list[tuple[float, int, float]]]:
+) -> dict[int, list[tuple[float, int, float, int, int]]]:
     """
-    For each column x with foreground pixels, return list of (y_center, height, quality_weight).
+    For each column x with foreground pixels, return list of (y_center, height, quality_weight, y0, y1).
     """
-    h, w = mask.shape
-    col_runs: dict[int, list[tuple[float, int, float]]] = {}
+    _, w = mask.shape
+    col_runs: dict[int, list[tuple[float, int, float, int, int]]] = {}
     for x in range(w):
         ys = np.flatnonzero(mask[:, x])
         if len(ys) == 0:
             continue
-        # Split into contiguous vertical runs (allow 1px gap inside anti-aliased thick stroke)
         splits = np.where(np.diff(ys) > 2)[0] + 1
         groups = np.split(ys, splits)
-        runs: list[tuple[float, int, float]] = []
+        runs: list[tuple[float, int, float, int, int]] = []
         for g in groups:
             y0, y1 = int(g[0]), int(g[-1])
             run_h = y1 - y0 + 1
@@ -371,25 +478,24 @@ def _extract_column_runs(
             weights = np.maximum(0.05, tau - des)
             y_c = float((g.astype(np.float64) * weights).sum() / float(weights.sum()))
             qual = float(weights.mean())
-            runs.append((y_c, run_h, qual))
+            runs.append((y_c, run_h, qual, y0, y1))
         if runs:
             col_runs[x] = runs
     return col_runs
 
 
 def _track_line_bidirectional(
-    col_runs: dict[int, list[tuple[float, int, float]]],
+    col_runs: dict[int, list[tuple[float, int, float, int, int]]],
     roi_h: int,
 ) -> list[tuple[int, float]]:
     """
-    Track a single-valued curve y(x) cleanly across columns, handling multi-run noise
-    and crossing/dashed gaps using bidirectional momentum from the strongest anchor run.
+    Track a single-valued curve y(x) cleanly across columns, handling multi-run noise,
+    steep spectroscopic/step peaks (via consecutive-column agreement), and crossing/dashed gaps.
     """
     if not col_runs:
         return []
 
     xs_sorted = sorted(col_runs.keys())
-    # Find the longest contiguous horizontal sequence of single-run columns as a rock-solid anchor
     best_seg: list[int] = []
     cur_seg: list[int] = []
     for x in xs_sorted:
@@ -411,7 +517,6 @@ def _track_line_bidirectional(
         best_seg = cur_seg
 
     if not best_seg:
-        # Fallback: pick highest-quality run in each column with median continuity
         anchor_x = xs_sorted[len(xs_sorted) // 2]
         anchor_y = max(col_runs[anchor_x], key=lambda r: r[2])[0]
         anchor_idx = xs_sorted.index(anchor_x)
@@ -423,11 +528,10 @@ def _track_line_bidirectional(
         left_start_idx = xs_sorted.index(best_seg[0]) - 1
         right_start_idx = xs_sorted.index(best_seg[-1]) + 1
 
-    def estimate_slope(history: list[tuple[int, float]], direction: int) -> float:
-        """Estimate local dy/dx from the last few accepted points (clamped)."""
+    def estimate_slope(history: list[tuple[int, float]]) -> float:
         if len(history) < 3:
             return 0.0
-        pts = history[-10:]
+        pts = history[-8:]
         hx = np.array([p[0] for p in pts], dtype=np.float64)
         hy = np.array([p[1] for p in pts], dtype=np.float64)
         dx = hx - hx.mean()
@@ -435,50 +539,66 @@ def _track_line_bidirectional(
         if denom < 1e-6:
             return 0.0
         slope = float((dx * (hy - hy.mean())).sum() / denom)
-        return max(-3.5, min(3.5, slope))
+        return max(-6.0, min(6.0, slope))
 
-    def sweep(indices: list[int], initial_hist: list[tuple[int, float]], direction: int) -> None:
+    def _next_col_agrees(pos_in_indices: int, indices: list[int], cand_y: float, cand_y0: int, cand_y1: int, cur_x: int) -> bool:
+        """Check whether the immediately following column agrees with cand_y (steep peak / step support)."""
+        if pos_in_indices + 1 >= len(indices):
+            return False
+        nx = xs_sorted[indices[pos_in_indices + 1]]
+        if abs(nx - cur_x) > 3:
+            return False
+        for nr in col_runs[nx]:
+            ny_c, _, _, ny0, ny1 = nr
+            if abs(cand_y - ny_c) <= 6.0:
+                return True
+            # Vertical intervals touch or overlap within 6px (steep peak flank)
+            if ny0 <= cand_y1 + 6 and ny1 >= cand_y0 - 6:
+                return True
+        return False
+
+    def sweep(indices: list[int], initial_hist: list[tuple[int, float]]) -> None:
         hist = list(initial_hist)
-        for idx in indices:
+        for pos, idx in enumerate(indices):
             x = xs_sorted[idx]
             runs = col_runs[x]
             last_x, last_y = hist[-1]
             dx = float(x - last_x)
-            slope = estimate_slope(hist, direction)
-            pred_y = last_y + slope * dx
-            # Clamp prediction within plot ROI
-            pred_y = max(0.0, min(float(roi_h - 1), pred_y))
+            slope = estimate_slope(hist)
+            pred_y = max(0.0, min(float(roi_h - 1), last_y + slope * dx))
 
             if len(runs) == 1:
-                cand_y, run_h, _ = runs[0]
-                # Reject impossible isolated wild jump if dx is small
+                cand_y, run_h, _, ry0, ry1 = runs[0]
                 max_jump = max(18.0, abs(dx) * 4.5 + 12.0)
-                if abs(cand_y - pred_y) <= max_jump or abs(dx) > 45:
+                # Accept if within momentum jump, OR vertical stroke touches last_y, OR consecutive columns agree (sharp peak!)
+                touches_last = (ry0 - 6.0 <= last_y <= ry1 + 6.0) and abs(dx) <= 3.0
+                steep_ok = abs(dx) <= 4.0 and _next_col_agrees(pos, indices, cand_y, ry0, ry1, x)
+                if abs(cand_y - pred_y) <= max_jump or abs(dx) > 45 or touches_last or steep_ok:
                     selected[x] = cand_y
                     hist.append((x, cand_y))
             else:
-                # Pick run closest to momentum prediction (slightly preferring thinner/higher-quality runs)
                 best_r = min(runs, key=lambda r: abs(r[0] - pred_y) + 0.15 * max(0, r[1] - 8))
+                cand_y, _, _, ry0, ry1 = best_r
                 max_jump = max(20.0, abs(dx) * 4.5 + 14.0)
-                if abs(best_r[0] - pred_y) <= max_jump or abs(dx) > 45:
-                    selected[x] = best_r[0]
-                    hist.append((x, best_r[0]))
+                touches_last = (ry0 - 6.0 <= last_y <= ry1 + 6.0) and abs(dx) <= 3.0
+                steep_ok = abs(dx) <= 4.0 and _next_col_agrees(pos, indices, cand_y, ry0, ry1, x)
+                if abs(cand_y - pred_y) <= max_jump or abs(dx) > 45 or touches_last or steep_ok:
+                    selected[x] = cand_y
+                    hist.append((x, cand_y))
 
-    # Sweep right
     if right_start_idx < len(xs_sorted):
         init_r = sorted(selected.items())[-10:]
-        sweep(list(range(right_start_idx, len(xs_sorted))), init_r, direction=1)
+        sweep(list(range(right_start_idx, len(xs_sorted))), init_r)
 
-    # Sweep left
     if left_start_idx >= 0:
         init_l = list(reversed(sorted(selected.items())[:10]))
-        sweep(list(range(left_start_idx, -1, -1)), init_l, direction=-1)
+        sweep(list(range(left_start_idx, -1, -1)), init_l)
 
     return sorted(selected.items(), key=lambda p: p[0])
 
 
 def _hampel_filter_points(pts: list[tuple[int, float]], half_win: int = 4) -> list[tuple[int, float]]:
-    """Remove isolated vertical spike outliers while preserving true peaks and edges."""
+    """Remove isolated 1-column vertical spike outliers while preserving true sharp peaks and edges."""
     n = len(pts)
     if n < 7:
         return pts
@@ -488,14 +608,21 @@ def _hampel_filter_points(pts: list[tuple[int, float]], half_win: int = 4) -> li
     for i in range(1, n - 1):
         lo = max(0, i - half_win)
         hi = min(n, i + half_win + 1)
-        # Only flag if both immediate neighbors are close in x
         if xs[i] - xs[i - 1] > 8 or xs[i + 1] - xs[i] > 8:
             continue
         nbrs = np.concatenate([ys[lo:i], ys[i + 1 : hi]])
         med = float(np.median(nbrs))
         mad = float(np.median(np.abs(nbrs - med)))
-        thresh = max(6.0, 4.0 * mad)
-        if abs(ys[i] - med) > thresh and abs(ys[i] - ys[i - 1]) > thresh and abs(ys[i] - ys[i + 1]) > thresh:
+        thresh = max(8.0, 4.5 * mad)
+        # Only drop isolated single-pixel spike where BOTH immediate neighbors sit flat near the local median
+        # (preserves true sharp spectroscopic peaks whose shoulders already rise toward the apex!)
+        if (
+            abs(ys[i] - med) > thresh
+            and abs(ys[i] - ys[i - 1]) > thresh
+            and abs(ys[i] - ys[i + 1]) > thresh
+            and abs(ys[i - 1] - med) <= 3.5
+            and abs(ys[i + 1] - med) <= 3.5
+        ):
             keep[i] = False
     return [pts[i] for i in range(n) if keep[i]]
 
@@ -518,7 +645,6 @@ def _bridge_gaps_and_resample(
     xs_raw = np.array([p[0] for p in pts], dtype=np.float64)
     ys_raw = np.array([p[1] for p in pts], dtype=np.float64)
 
-    # Build dense per-pixel array across [x_first, x_last]
     x_first = int(xs_raw[0])
     x_last = int(xs_raw[-1])
     span = x_last - x_first + 1
@@ -536,7 +662,6 @@ def _bridge_gaps_and_resample(
             x1, y1 = xs_raw[i + 1], ys_raw[i + 1]
             gap = x1 - x0
             if 1.5 < gap <= max_gap_px:
-                # Estimate left and right slopes from up to 6 nearby points
                 l_idx = max(0, i - 6)
                 r_idx = min(len(xs_raw) - 1, i + 1 + 6)
                 s_l = (
@@ -549,7 +674,6 @@ def _bridge_gaps_and_resample(
                     if (r_idx - (i + 1)) >= 2
                     else (y1 - y0) / gap
                 )
-                # Use cubic Hermite if slopes are reasonable, else linear
                 steps = int(round(gap)) - 1
                 t = np.linspace(1.0 / gap, (gap - 1.0) / gap, steps)
                 h00 = 2 * t**3 - 3 * t**2 + 1
@@ -558,7 +682,6 @@ def _bridge_gaps_and_resample(
                 h11 = t**3 - t**2
                 y_herm = h00 * y0 + h10 * gap * s_l + h01 * y1 + h11 * gap * s_r
                 y_lin = y0 + (y1 - y0) * t
-                # Blend/clamp Hermite to prevent wild overshoot
                 y_lo = min(y0, y1) - 0.30 * abs(y1 - y0) - 8.0
                 y_hi = max(y0, y1) + 0.30 * abs(y1 - y0) + 8.0
                 if np.any(y_herm < y_lo) or np.any(y_herm > y_hi):
@@ -572,19 +695,27 @@ def _bridge_gaps_and_resample(
     dx_arr = np.array(dense_x, dtype=np.float64)
     dy_arr = np.array(dense_y, dtype=np.float64)
 
-    # Gentle 3-point Savitzky-Golay / weighted smoothing on dense contiguous pixels (sub-pixel jitter reduction)
+    # Gentle 3-point smoothing ONLY on low-curvature segments so sharp narrow peaks aren't flattened!
     if len(dy_arr) >= 5:
         smoothed = dy_arr.copy()
         for i in range(1, len(dy_arr) - 1):
             if dx_arr[i] - dx_arr[i - 1] <= 1.5 and dx_arr[i + 1] - dx_arr[i] <= 1.5:
-                smoothed[i] = 0.25 * dy_arr[i - 1] + 0.50 * dy_arr[i] + 0.25 * dy_arr[i + 1]
+                curv = abs(dy_arr[i - 1] - 2.0 * dy_arr[i] + dy_arr[i + 1])
+                if curv <= 4.0:
+                    smoothed[i] = 0.25 * dy_arr[i - 1] + 0.50 * dy_arr[i] + 0.25 * dy_arr[i + 1]
         dy_arr = smoothed
 
-    # Resample to clean output density (~target_points), keeping endpoints
     if len(dx_arr) <= target_points:
         return dx_arr, dy_arr
 
-    idx = np.unique(np.round(np.linspace(0, len(dx_arr) - 1, target_points)).astype(int))
+    # Always preserve sharpest local extrema (peaks/valleys) when subsampling!
+    base_idx = set(np.round(np.linspace(0, len(dx_arr) - 1, target_points)).astype(int).tolist())
+    if len(dy_arr) >= 5:
+        d2 = np.abs(dy_arr[:-2] - 2.0 * dy_arr[1:-1] + dy_arr[2:])
+        sharp = np.flatnonzero(d2 >= 3.0) + 1
+        if len(sharp) <= 40:
+            base_idx.update(sharp.tolist())
+    idx = np.array(sorted(base_idx), dtype=int)
     return dx_arr[idx], dy_arr[idx]
 
 
@@ -597,18 +728,22 @@ def _extract_line_series(
     yt: int,
     cal: CalibrationResult,
     refined_rgb: tuple[int, int, int],
+    extra_warnings: list[str] | None = None,
 ) -> ExtractedSeries:
+    roi_h, roi_w = mask.shape
     cleaned = _remove_small_specks(mask, min_area=5)
     col_runs = _extract_column_runs(cleaned, de_map, tau)
-    tracked = _track_line_bidirectional(col_runs, roi_h=mask.shape[0])
+    tracked = _track_line_bidirectional(col_runs, roi_h=roi_h)
     filtered = _hampel_filter_points(tracked)
-    px_roi, py_roi = _bridge_gaps_and_resample(filtered, roi_h=mask.shape[0])
+    max_gap = max(120, int(0.35 * roi_w)) if cal.legend_boxes else max(85, int(0.18 * roi_w))
+    px_roi, py_roi = _bridge_gaps_and_resample(filtered, roi_h=roi_h, max_gap_px=max_gap)
 
     res = ExtractedSeries(
         spec=spec,
         refined_rgb=refined_rgb,
         delta_e_threshold=tau,
         mask_pixel_count=int(cleaned.sum()),
+        warnings=list(extra_warnings or []),
     )
     if len(px_roi) == 0:
         res.warnings.append(f"No line pixels extracted for series '{spec.name}'")
@@ -624,8 +759,8 @@ def _extract_line_series(
     res.x = x_vals.tolist()
     res.y = y_vals.tolist()
 
-    # Compute pixel-space self-consistency metrics against cleaned mask
-    _compute_line_metrics(res, cleaned, xl, yt)
+    tracked_cols = {int(p[0]) for p in filtered}
+    _compute_line_metrics(res, cleaned, xl, yt, tracked_cols)
     return res
 
 
@@ -634,20 +769,26 @@ def _compute_line_metrics(
     mask: np.ndarray,
     xl: int,
     yt: int,
+    tracked_cols: set[int],
 ) -> None:
-    """Evaluate pixel-space RMSE, precision, and column coverage against foreground mask."""
+    """
+    Evaluate honest pixel-space RMSE, precision, span_coverage, and density_coverage.
+    Computes pixel_rmse and precision ONLY on columns where `mask` actually has foreground
+    pixels (excluding bridged legend/dashed gaps).
+    """
     if not res.px or int(mask.sum()) == 0:
         res.pixel_rmse = 999.0
         res.coverage = 0.0
+        res.span_coverage = 0.0
+        res.density_coverage = 0.0
         res.precision = 0.0
         return
 
-    # Distance transform from foreground mask pixels
     h, w = mask.shape
+    col_has_fg = mask.any(axis=0)
     if _ndi is not None:
         dist_map = _ndi.distance_transform_edt(~mask.astype(bool))
     else:
-        # Pure-numpy fallback: compute exact distance to nearest foreground pixel per sampled point
         dist_map = None
         fg_ys, fg_xs = np.nonzero(mask)
 
@@ -657,6 +798,9 @@ def _compute_line_metrics(
         rx = int(round(px - xl))
         ry = int(round(py - yt))
         if 0 <= rx < w and 0 <= ry < h:
+            # Skip bridged gap columns (dashed/legend gaps) when evaluating pixel fidelity
+            if not col_has_fg[rx]:
+                continue
             if dist_map is not None:
                 d = float(dist_map[ry, rx])
             else:
@@ -668,14 +812,138 @@ def _compute_line_metrics(
     if dists:
         res.pixel_rmse = float(np.sqrt(np.mean(np.square(dists))))
         res.precision = float(hits) / float(len(dists))
+    else:
+        res.pixel_rmse = 0.0
+        res.precision = 1.0
 
-    # Column coverage: fraction of columns containing foreground pixels that fall within [min_px, max_px]
-    fg_cols = np.flatnonzero(mask.any(axis=0))
-    if len(fg_cols) > 0:
-        min_rx = min(res.px) - xl - 1.0
-        max_rx = max(res.px) - xl + 1.0
-        covered = int(((fg_cols >= min_rx) & (fg_cols <= max_rx)).sum())
-        res.coverage = float(covered) / float(len(fg_cols))
+    # True span_coverage = (max_rx - min_rx) / roi_width
+    min_rx = min(res.px) - xl
+    max_rx = max(res.px) - xl
+    res.span_coverage = float(np.clip((max_rx - min_rx) / max(1.0, float(w - 1)), 0.0, 1.0))
+
+    # True density_coverage = len(tracked_cols & fg_cols) / max(1, len(fg_cols))
+    fg_cols = set(np.flatnonzero(col_has_fg).tolist())
+    if fg_cols:
+        res.density_coverage = float(len(tracked_cols & fg_cols)) / float(len(fg_cols))
+    else:
+        res.density_coverage = 0.0
+
+    res.coverage = res.span_coverage
+
+
+def _median_horizontal_run_width(mask: np.ndarray) -> float:
+    """Compute median contiguous horizontal run width across foreground rows."""
+    widths: list[int] = []
+    rows = np.flatnonzero(mask.any(axis=1))
+    # Subsample rows if very tall
+    step = max(1, len(rows) // 120)
+    for y in rows[::step]:
+        xs = np.flatnonzero(mask[y, :])
+        if len(xs) == 0:
+            continue
+        splits = np.where(np.diff(xs) > 1)[0] + 1
+        for g in np.split(xs, splits):
+            widths.append(int(g[-1] - g[0] + 1))
+    return float(np.median(widths)) if widths else 0.0
+
+
+def _split_touching_bar_interval(
+    clean: np.ndarray,
+    roi_gray: np.ndarray,
+    x0: int,
+    x1: int,
+    base_ry: float,
+    med_w: float,
+) -> list[tuple[int, int]]:
+    """
+    Split a wide merged bar interval using:
+      1) Vertical height valleys or sharp height steps, OR
+      2) Dark internal vertical border lines between touching bars,
+    falling back to uniform width splitting if needed.
+    """
+    bw = x1 - x0 + 1
+    if bw <= max(10, int(round(1.65 * med_w))):
+        return [(x0, x1)]
+
+    # Compute per-column height from baseline
+    heights = np.zeros(bw, dtype=np.float64)
+    for i, cx in enumerate(range(x0, x1 + 1)):
+        ys = np.flatnonzero(clean[:, cx])
+        if len(ys) == 0:
+            continue
+        above = ys[ys <= base_ry + 2]
+        below = ys[ys >= base_ry - 2]
+        if len(above) >= len(below) and len(above) > 0:
+            heights[i] = max(0.0, base_ry - float(above.min()))
+        elif len(below) > 0:
+            heights[i] = max(0.0, float(below.max()) - base_ry)
+
+    max_h = float(heights.max())
+    splits: list[int] = []
+
+    if max_h >= 8.0:
+        # 1) Look for dark internal vertical edges inside [x0+3 .. x1-3]
+        bg_lum = float(np.percentile(roi_gray, 92))
+        dark_map = np.maximum(0.0, bg_lum - roi_gray)
+        edge_cols: list[int] = []
+        for i in range(3, bw - 3):
+            cx = x0 + i
+            loc_h = min(heights[max(0, i - 2)], heights[min(bw - 1, i + 2)])
+            if loc_h < 6.0:
+                continue
+            y_lo = max(0, int(round(base_ry - loc_h)))
+            y_hi = min(clean.shape[0], int(round(base_ry)))
+            if y_hi - y_lo < 5:
+                continue
+            col_dark_frac = float((dark_map[y_lo:y_hi, cx] >= 55.0).mean())
+            if col_dark_frac >= 0.65:
+                edge_cols.append(cx)
+        # Cluster adjacent dark edge columns
+        if edge_cols:
+            grp = [edge_cols[0]]
+            for c in edge_cols[1:]:
+                if c - grp[-1] <= 3:
+                    grp.append(c)
+                else:
+                    splits.append(int(round(np.mean(grp))))
+                    grp = [c]
+            splits.append(int(round(np.mean(grp))))
+
+        # 2) If no dark internal edges, look for clear vertical height valleys
+        if not splits:
+            for i in range(3, bw - 3):
+                left_max = float(heights[max(0, i - 4) : i].max())
+                right_max = float(heights[i + 1 : min(bw, i + 5)].max())
+                if heights[i] <= min(left_max, right_max) - max(5.0, 0.18 * max_h):
+                    cx = x0 + i
+                    if not splits or cx - splits[-1] >= max(5, int(0.45 * med_w)):
+                        splits.append(cx)
+
+    if splits:
+        out: list[tuple[int, int]] = []
+        cur = x0
+        for sp in splits:
+            if sp - 1 >= cur + 2:
+                out.append((cur, sp - 1))
+                cur = sp + 1
+        if x1 >= cur + 2:
+            out.append((cur, x1))
+        if len(out) >= 2:
+            return out
+
+    # Fallback: uniform splitting when bw > 1.75 * med_w
+    if bw > 1.75 * med_w and med_w >= 6:
+        n_sub = max(2, int(round(bw / med_w)))
+        sub_w = bw / float(n_sub)
+        out = []
+        for s_i in range(n_sub):
+            sx0 = int(round(x0 + s_i * sub_w))
+            sx1 = int(round(x0 + (s_i + 1) * sub_w)) - 1
+            if sx1 >= sx0:
+                out.append((sx0, sx1))
+        return out
+
+    return [(x0, x1)]
 
 
 def _extract_bar_series(
@@ -687,12 +955,15 @@ def _extract_bar_series(
     yt: int,
     cal: CalibrationResult,
     refined_rgb: tuple[int, int, int],
+    roi_gray: np.ndarray,
+    extra_warnings: list[str] | None = None,
 ) -> ExtractedSeries:
     """
-    Extract vertical bars for one series:
-      - Locates zero baseline (or bottom spine for positive/log/height_ratio charts)
-      - Segments individual bars horizontally (with splitting for touching same-color bars)
-      - Computes sub-pixel bar height using interior-column median (immune to error bars & corner AA)
+    Extract vertical bars AND thin vertical sticks (1-3px, 竖棒图/stem/lollipop) for one series:
+      - Conditional (2,2) opening ONLY when median horizontal run width >= 5px
+      - Baseline-anchored narrow stick tracing (1-4px) with sub-pixel x_center/y_top and marker-head centroid
+      - Hollow / outlined bar support (left+right baseline-anchored borders + top horizontal edge)
+      - Touching same-color bar splitting via dark internal edges / height valleys
     """
     h, w = mask.shape
     pb = cal.plot_box
@@ -705,7 +976,7 @@ def _extract_bar_series(
         base_val = float(y_cal.box_min)
         base_py_full = float(pb.y_bottom)
 
-    base_ry = base_py_full - float(yt)
+    base_ry = float(np.clip(base_py_full - float(yt), 0.0, float(h - 1)))
 
     res = ExtractedSeries(
         spec=spec,
@@ -714,27 +985,32 @@ def _extract_bar_series(
         refined_rgb=refined_rgb,
         delta_e_threshold=tau,
         mask_pixel_count=int(mask.sum()),
+        warnings=list(extra_warnings or []),
     )
 
-    if int(mask.sum()) < 10:
+    if int(mask.sum()) < 3:
         res.warnings.append(f"No bar pixels extracted for series '{spec.name}'")
         return res
 
-    # Clean tiny noise and close horizontal gridline gaps inside solid bars
     b_mask = mask.astype(bool)
-    if _ndi is not None:
+    med_run_w = _median_horizontal_run_width(b_mask)
+    if _ndi is not None and med_run_w >= 5.0:
         clean = _ndi.binary_opening(b_mask, structure=np.ones((2, 2), dtype=bool))
         clean = _ndi.binary_closing(clean, structure=np.ones((3, 3), dtype=bool))
     else:
         clean = b_mask
 
     col_counts = clean.sum(axis=0)
-    active = col_counts >= 3
+    # Allow col_counts >= 1 when anchored within <= 2px of base_ry (for short thin vertical sticks!)
+    base_y0 = max(0, int(math.floor(base_ry)) - 3)
+    base_y1 = min(h, int(math.ceil(base_ry)) + 4)
+    anchored_near_base = clean[base_y0:base_y1, :].any(axis=0)
+    active = (col_counts >= 3) | ((col_counts >= 1) & anchored_near_base)
     if not active.any():
-        res.warnings.append(f"No tall bar columns found for series '{spec.name}'")
+        res.warnings.append(f"No bar/stick columns found for series '{spec.name}'")
         return res
 
-    # Segment contiguous horizontal intervals
+    # Segment contiguous horizontal intervals (allow bw >= 1 for 1px vertical sticks!)
     intervals: list[tuple[int, int]] = []
     x = 0
     while x < w:
@@ -743,37 +1019,130 @@ def _extract_bar_series(
             while x < w and active[x]:
                 x += 1
             x1 = x - 1
-            if x1 - x0 + 1 >= 3:
+            if x1 - x0 + 1 >= 1:
                 intervals.append((x0, x1))
         else:
             x += 1
 
-    # Check if any wide interval is actually 2+ merged bars of the same color
+    # Split touching same-color bars using height valleys / dark internal vertical edges
     if len(intervals) >= 2:
         widths = [b - a + 1 for a, b in intervals]
         med_w = float(np.median(widths))
-        split_intervals: list[tuple[int, int]] = []
-        for x0, x1 in intervals:
-            bw = x1 - x0 + 1
-            if bw > 1.75 * med_w and med_w >= 6:
-                n_sub = max(2, int(round(bw / med_w)))
-                sub_w = bw / float(n_sub)
-                for s_i in range(n_sub):
-                    sx0 = int(round(x0 + s_i * sub_w))
-                    sx1 = int(round(x0 + (s_i + 1) * sub_w)) - 1
-                    if sx1 >= sx0:
-                        split_intervals.append((sx0, sx1))
-            else:
-                split_intervals.append((x0, x1))
-        intervals = split_intervals
+        if med_w >= 6.0:
+            split_intervals: list[tuple[int, int]] = []
+            for x0, x1 in intervals:
+                split_intervals.extend(
+                    _split_touching_bar_interval(clean, roi_gray, x0, x1, base_ry, med_w)
+                )
+            intervals = split_intervals
 
     bar_px: list[float] = []
     bar_py: list[float] = []
     bar_w_px: list[float] = []
+    recon = np.zeros_like(clean)
 
     for x0, x1 in intervals:
         bw = x1 - x0 + 1
-        # Interior columns avoid anti-aliased side edges
+
+        # Case A: Narrow vertical stick (1 <= bw <= 4 px)
+        if bw <= 4:
+            sub = clean[:, x0 : x1 + 1]
+            row_active = sub.any(axis=1)
+            ys_all = np.flatnonzero(row_active)
+            if len(ys_all) == 0:
+                continue
+
+            # Determine direction from baseline using pixels near baseline
+            near_above = ys_all[(ys_all <= base_ry + 2.5) & (ys_all >= base_ry - 6.0)]
+            near_below = ys_all[(ys_all >= base_ry - 2.5) & (ys_all <= base_ry + 6.0)]
+            if len(near_above) == 0 and len(near_below) == 0:
+                continue
+
+            above_cnt = int((ys_all <= base_ry + 1.0).sum())
+            below_cnt = int((ys_all >= base_ry - 1.0).sum())
+            is_positive = (len(near_above) > 0 and above_cnt >= below_cnt) or len(near_below) == 0
+
+            # Trace contiguous vertical run anchored within <= 3px of base_ry (allow gap <= 1px, never jumping to floating labels!)
+            if is_positive:
+                cand_ys = ys_all[ys_all <= base_ry + 2.5]
+                if len(cand_ys) == 0 or (base_ry - float(cand_ys.max())) > 3.5:
+                    continue
+                # Walk upward from bottom-most anchored pixel
+                traced_ys = [int(cand_ys[-1])]
+                for y_cur in reversed(cand_ys[:-1].tolist()):
+                    if traced_ys[-1] - y_cur <= 2:  # gap <= 1px
+                        traced_ys.append(int(y_cur))
+                    else:
+                        break
+                ye = min(traced_ys)
+                y_lo_tr, y_hi_tr = ye, max(traced_ys)
+            else:
+                cand_ys = ys_all[ys_all >= base_ry - 2.5]
+                if len(cand_ys) == 0 or (float(cand_ys.min()) - base_ry) > 3.5:
+                    continue
+                traced_ys = [int(cand_ys[0])]
+                for y_cur in cand_ys[1:].tolist():
+                    if y_cur - traced_ys[-1] <= 2:
+                        traced_ys.append(int(y_cur))
+                    else:
+                        break
+                ye = max(traced_ys)
+                y_lo_tr, y_hi_tr = min(traced_ys), ye
+
+            if len(traced_ys) < 2 and abs(float(ye) - base_ry) < 1.5:
+                continue
+
+            # Intensity-weighted sub-pixel x_center across traced stick pixels
+            sub_tr = clean[y_lo_tr : y_hi_tr + 1, x0 : x1 + 1]
+            sub_de = de_map[y_lo_tr : y_hi_tr + 1, x0 : x1 + 1]
+            w_mat = np.where(sub_tr, np.maximum(0.05, tau - sub_de), 0.0)
+            col_w = w_mat.sum(axis=0)
+            x_coords = np.arange(x0, x1 + 1, dtype=np.float64)
+            center_rx = (
+                float((x_coords * col_w).sum() / float(col_w.sum()))
+                if float(col_w.sum()) > 1e-6
+                else 0.5 * float(x0 + x1)
+            )
+
+            # Sub-pixel y_top refinement
+            edge_ry = float(ye)
+            if is_positive and ye > 0:
+                top_de_cur = float(np.min(de_map[ye, x0 : x1 + 1]))
+                top_de_prev = float(np.min(de_map[ye - 1, x0 : x1 + 1]))
+                if top_de_prev < tau * 1.45:
+                    frac = max(0.0, min(0.5, 0.5 * (1.0 - (top_de_prev - top_de_cur) / max(10.0, tau))))
+                    edge_ry = float(ye) - frac
+            elif (not is_positive) and ye + 1 < h:
+                bot_de_cur = float(np.min(de_map[ye, x0 : x1 + 1]))
+                bot_de_next = float(np.min(de_map[ye + 1, x0 : x1 + 1]))
+                if bot_de_next < tau * 1.45:
+                    frac = max(0.0, min(0.5, 0.5 * (1.0 - (bot_de_next - bot_de_cur) / max(10.0, tau))))
+                    edge_ry = float(ye) + frac
+
+            # Lollipop marker-head check: if a wider marker head (width >= 4px) sits atop a 1-2px stem,
+            # use the marker centroid as y_top rather than the top rim!
+            if bw <= 2:
+                hx0 = max(0, int(round(center_rx)) - 6)
+                hx1 = min(w, int(round(center_rx)) + 7)
+                hy0 = max(0, ye - 2)
+                hy1 = min(h, ye + 8) if is_positive else min(h, ye + 3)
+                if not is_positive:
+                    hy0 = max(0, ye - 7)
+                head_patch = clean[hy0:hy1, hx0:hx1]
+                row_widths = head_patch.sum(axis=1)
+                wide_rows = np.flatnonzero(row_widths >= 4)
+                if len(wide_rows) >= 2:
+                    hy_coords = (wide_rows + hy0).astype(np.float64)
+                    hw_weights = row_widths[wide_rows].astype(np.float64)
+                    edge_ry = float((hy_coords * hw_weights).sum() / float(hw_weights.sum()))
+
+            bar_px.append(center_rx + float(xl))
+            bar_py.append(edge_ry + float(yt))
+            bar_w_px.append(float(bw))
+            recon[y_lo_tr : y_hi_tr + 1, x0 : x1 + 1] = True
+            continue
+
+        # Case B: Wide bar (bw >= 5 px) — solid OR hollow/outlined
         margin = max(1, int(round(0.15 * bw))) if bw >= 7 else 0
         ix0 = x0 + margin
         ix1 = max(ix0, x1 - margin)
@@ -803,7 +1172,6 @@ def _extract_bar_series(
                 base_gaps.append(max(0.0, base_ry - float(y_near_base)))
                 span_h = max(1.0, base_ry - float(ye))
                 fill_ratios.append(float(len(c_pos)) / span_h)
-                # Sub-pixel top edge refinement using fractional color match at ye - 1
                 if ye > 0 and de_map[ye - 1, cx] < tau * 1.45:
                     frac = max(0.0, min(0.5, 0.5 * (1.0 - (de_map[ye - 1, cx] - de_map[ye, cx]) / max(10.0, tau))))
                     col_edges.append(float(ye) - frac)
@@ -827,10 +1195,39 @@ def _extract_bar_series(
         if not col_edges:
             continue
 
-        # Reject floating non-bar blobs (e.g., unmasked legend swatches) not anchored to baseline
         med_gap = float(np.median(base_gaps))
         med_fill = float(np.median(fill_ratios))
-        if med_gap > max(8.0, 0.03 * h) or med_fill < 0.65:
+        is_solid = (med_gap <= max(8.0, 0.03 * h)) and (med_fill >= 0.65)
+        is_hollow = False
+
+        if not is_solid:
+            # Verify hollow/outlined bar: baseline-anchored left & right borders + consistent top horizontal edge!
+            edge_ry_cand = float(np.median(col_edges))
+            y_lo_b = max(0, int(round(min(edge_ry_cand, base_ry))))
+            y_hi_b = min(h, int(round(max(edge_ry_cand, base_ry))) + 1)
+            span_b = max(1, y_hi_b - y_lo_b)
+            left_band = clean[y_lo_b:y_hi_b, x0 : min(w, x0 + 3)].any(axis=1)
+            right_band = clean[y_lo_b:y_hi_b, max(0, x1 - 2) : x1 + 1].any(axis=1)
+            left_cov = float(left_band.mean())
+            right_cov = float(right_band.mean())
+            # Top/bottom horizontal edge coverage across interior
+            er_i = int(round(edge_ry_cand))
+            top_band = clean[max(0, er_i - 2) : min(h, er_i + 3), ix0 : ix1 + 1].any(axis=0)
+            top_cov = float(top_band.mean()) if top_band.size > 0 else 0.0
+            # Check borders reach near baseline
+            left_near_base = clean[base_y0:base_y1, x0 : min(w, x0 + 3)].any()
+            right_near_base = clean[base_y0:base_y1, max(0, x1 - 2) : x1 + 1].any()
+            if (
+                span_b >= 4
+                and left_cov >= 0.65
+                and right_cov >= 0.65
+                and top_cov >= 0.65
+                and left_near_base
+                and right_near_base
+            ):
+                is_hollow = True
+
+        if not (is_solid or is_hollow):
             continue
 
         edge_ry = float(np.median(col_edges))
@@ -838,6 +1235,19 @@ def _extract_bar_series(
         bar_px.append(center_rx + float(xl))
         bar_py.append(edge_ry + float(yt))
         bar_w_px.append(float(bw))
+
+        ry_edge = int(round(edge_ry))
+        ry_base = int(round(base_ry))
+        y_lo = max(0, min(ry_edge, ry_base))
+        y_hi = min(h, max(ry_edge, ry_base) + 1)
+        if is_hollow:
+            # Reconstruct hollow outline for honest precision/coverage
+            recon[y_lo:y_hi, x0 : min(w, x0 + 3)] = True
+            recon[y_lo:y_hi, max(0, x1 - 2) : x1 + 1] = True
+            recon[max(0, ry_edge - 1) : min(h, ry_edge + 2), x0 : x1 + 1] = True
+            recon[max(0, ry_base - 1) : min(h, ry_base + 2), x0 : x1 + 1] = True
+        else:
+            recon[y_lo:y_hi, x0 : x1 + 1] = True
 
     if not bar_px:
         res.warnings.append(f"No valid bars detected for series '{spec.name}'")
@@ -851,22 +1261,13 @@ def _extract_bar_series(
     res.y = cal.y_cal.px_to_val(py_arr).tolist()
     res.bar_widths_px = bar_w_px
 
-    # Evaluate bar mask reconstruction IoU / coverage
-    recon = np.zeros_like(clean)
-    for cx, cy, bw in zip(bar_px, bar_py, bar_w_px):
-        rx0 = max(0, int(round(cx - xl - bw / 2.0)))
-        rx1 = min(w, int(round(cx - xl + bw / 2.0)))
-        ry_edge = int(round(cy - yt))
-        ry_base = int(round(base_ry))
-        y_lo = max(0, min(ry_edge, ry_base))
-        y_hi = min(h, max(ry_edge, ry_base) + 1)
-        recon[y_lo:y_hi, rx0:rx1] = True
-
     inter = int((recon & clean).sum())
     union = int((recon | clean).sum())
     clean_sum = int(clean.sum())
     recon_sum = int(recon.sum())
     res.coverage = float(inter) / float(max(1, clean_sum))
+    res.span_coverage = res.coverage
+    res.density_coverage = res.coverage
     res.precision = float(inter) / float(max(1, recon_sum))
     res.pixel_rmse = float(1.0 - (float(inter) / float(max(1, union)))) * 5.0
     return res
@@ -879,20 +1280,25 @@ def extract_all_series(
     base_delta_e: float = 28.0,
 ) -> list[ExtractedSeries]:
     """
-    Extract all series from the calibrated plot using CIE Lab separation and
-    chart-type-specific (line / bar) engines.
+    Extract all series from the calibrated plot using CIE Lab + Background-Ray separation and
+    chart-type-specific (line / bar / stick) engines.
     """
-    has_bars = any(s.chart_type == "bar" for s in meta.series)
-    inset_y = 1 if has_bars else 2
+    # Use inset=1 for chromatic curves/bars so curves touching plot bounds aren't clipped;
+    # dark-neutral/black series automatically apply an extra 1px border trim inside segment_series_masks.
     xl, xr, yt, yb, valid_roi = _build_roi_masks(
-        (rgb.shape[0], rgb.shape[1]), cal, inset_x=2, inset_y=inset_y
+        (rgb.shape[0], rgb.shape[1]), cal, inset_x=1, inset_y=1
     )
     roi_rgb = rgb[yt : yb + 1, xl : xr + 1]
     lab_roi = rgb_to_lab_image(roi_rgb)
+    roi_gray = (
+        0.299 * roi_rgb[:, :, 0].astype(np.float32)
+        + 0.587 * roi_rgb[:, :, 1].astype(np.float32)
+        + 0.114 * roi_rgb[:, :, 2].astype(np.float32)
+    )
 
     prototypes = _refine_series_prototypes(lab_roi, valid_roi, meta.series)
-    masks, de_maps, thresholds = segment_series_masks(
-        lab_roi, valid_roi, meta.series, prototypes, cal.bg_rgb, base_delta_e=base_delta_e
+    masks, de_maps, thresholds, warn_lists = segment_series_masks(
+        roi_rgb, lab_roi, valid_roi, meta.series, prototypes, cal.bg_rgb, base_delta_e=base_delta_e
     )
 
     results: list[ExtractedSeries] = []
@@ -900,11 +1306,28 @@ def extract_all_series(
         ref_rgb = lab_to_rgb_tuple(prototypes[k])
         if spec.chart_type == "bar":
             ext = _extract_bar_series(
-                spec, masks[k], de_maps[k], thresholds[k], xl, yt, cal, ref_rgb
+                spec,
+                masks[k],
+                de_maps[k],
+                thresholds[k],
+                xl,
+                yt,
+                cal,
+                ref_rgb,
+                roi_gray=roi_gray,
+                extra_warnings=warn_lists[k],
             )
         else:
             ext = _extract_line_series(
-                spec, masks[k], de_maps[k], thresholds[k], xl, yt, cal, ref_rgb
+                spec,
+                masks[k],
+                de_maps[k],
+                thresholds[k],
+                xl,
+                yt,
+                cal,
+                ref_rgb,
+                extra_warnings=warn_lists[k],
             )
         results.append(ext)
 

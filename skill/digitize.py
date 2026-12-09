@@ -29,9 +29,9 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from calibration import calibrate_plot
+from calibration import CalibrationResult, calibrate_plot
 from extractor import ExtractedSeries, extract_all_series
-from meta_parser import load_meta, rgb_to_hex
+from meta_parser import PlotMeta, load_meta, rgb_to_hex
 from svg_renderer import render_editable_svg, render_verify_overlay, validate_svg
 
 
@@ -58,10 +58,32 @@ def _parse_plot_box_arg(val: str | None) -> tuple[float, float, float, float] | 
 def _series_quality_score(s: ExtractedSeries) -> float:
     if not s.x:
         return -1.0
-    # Reward coverage and precision, penalize high pixel RMSE
     pts_bonus = min(1.0, len(s.x) / (3.0 if s.spec.chart_type == "bar" else 20.0))
     rmse_penalty = min(1.0, s.pixel_rmse / 10.0)
-    return 0.45 * s.coverage + 0.35 * s.precision + 0.20 * pts_bonus - 0.30 * rmse_penalty
+    cov_term = 0.5 * s.span_coverage + 0.5 * s.density_coverage
+    return 0.45 * cov_term + 0.35 * s.precision + 0.20 * pts_bonus - 0.30 * rmse_penalty
+
+
+def _legend_overlaps_missing_x(s: ExtractedSeries, cal: CalibrationResult) -> bool:
+    """Check whether any detected legend box overlaps an x-region missing from extracted series `s`."""
+    if not cal.legend_boxes:
+        return False
+    if not s.px:
+        return True
+    pb = cal.plot_box
+    s_min_x = min(s.px)
+    s_max_x = max(s.px)
+    xs_sorted = sorted(s.px)
+    for bx0, _, bx1, _ in cal.legend_boxes:
+        # Legend overlaps left/right missing edge
+        if bx0 < s_min_x - 4.0 or bx1 > s_max_x + 4.0:
+            return True
+        # Or legend sits over a large internal gap in extracted x
+        for i in range(len(xs_sorted) - 1):
+            if xs_sorted[i + 1] - xs_sorted[i] > max(20.0, 0.08 * pb.width):
+                if bx1 >= xs_sorted[i] and bx0 <= xs_sorted[i + 1]:
+                    return True
+    return False
 
 
 def _write_data_csv(series_list: list[ExtractedSeries], csv_path: Path) -> int:
@@ -83,26 +105,150 @@ def _detect_case_id(
     explicit_case_id: str | None = None,
     raw_meta: dict[str, Any] | None = None,
 ) -> str | None:
-    """Resolve case_id from CLI flag, sibling case.json, or meta.json."""
+    """Resolve case_id from CLI flag, nearby case.json (parent, parent.parent, /input/case.json), or meta.json."""
     if explicit_case_id and explicit_case_id.strip():
         return explicit_case_id.strip()
-    sibling_case = meta_path.parent / "case.json"
-    if sibling_case.is_file():
-        try:
-            case_data = json.loads(sibling_case.read_text(encoding="utf-8-sig"))
-            if isinstance(case_data, dict):
-                for key in ("case_id", "id", "task_id"):
-                    val = case_data.get(key)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()
-        except Exception:
-            pass
+    candidates = [
+        meta_path.parent / "case.json",
+        meta_path.parent.parent / "case.json",
+        Path("/input/case.json"),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                case_data = json.loads(cand.read_text(encoding="utf-8-sig"))
+                if isinstance(case_data, dict):
+                    for key in ("case_id", "id", "task_id"):
+                        val = case_data.get(key)
+                        if isinstance(val, str) and val.strip():
+                            return val.strip()
+            except Exception:
+                pass
     if isinstance(raw_meta, dict):
         for key in ("case_id", "task_id"):
             val = raw_meta.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
     return None
+
+
+def build_ascii_diagnostics(
+    meta: PlotMeta,
+    cal: CalibrationResult,
+    series_list: list[ExtractedSeries],
+    warnings: list[str],
+    grid_w: int = 60,
+    grid_h: int = 22,
+) -> str:
+    """
+    Build a compact text-terminal diagnostic report (including a 60x22 ASCII plot preview)
+    so text-only agents can inspect plot-box, legend masks, ticks, and extracted curves/bars.
+    """
+    pb = cal.plot_box
+    lines: list[str] = [
+        "=== S05 DIGITIZE DIAGNOSTICS ===",
+        f"PlotMeta: chart_type={meta.chart_type} | title={meta.title!r}",
+        (
+            f"  X-axis: mode={meta.x_axis.mode} limits={meta.x_axis.limits} "
+            f"explicit={meta.x_axis.explicit_limits} cat={meta.x_axis.is_categorical} "
+            f"ticks={meta.x_axis.ticks[:10]}"
+        ),
+        (
+            f"  Y-axis: mode={meta.y_axis.mode} limits={meta.y_axis.limits} "
+            f"explicit={meta.y_axis.explicit_limits} cat={meta.y_axis.is_categorical} "
+            f"ticks={meta.y_axis.ticks[:10]}"
+        ),
+        f"  Unparsed meta keys: {meta.unparsed_keys if meta.unparsed_keys else '[]'}",
+        (
+            f"PlotBox: method={pb.method} | xl={pb.x_left:.1f} xr={pb.x_right:.1f} "
+            f"yt={pb.y_top:.1f} yb={pb.y_bottom:.1f} ({pb.width:.1f}x{pb.height:.1f}) "
+            f"bg_rgb={cal.bg_rgb}"
+        ),
+        (
+            f"X-Cal: method={cal.x_cal.method} side={cal.x_cal.tick_side or '-'} "
+            f"matched={cal.x_cal.matched_ticks} rms={cal.x_cal.tick_residual_px:.2f}px "
+            f"box=[{cal.x_cal.box_min:.4g}, {cal.x_cal.box_max:.4g}]"
+        ),
+        (
+            f"  X detected peaks ({len(cal.x_peaks)}): "
+            f"{[round(p, 1) for p in cal.x_peaks[:12]]}"
+        ),
+        (
+            f"  X fitted ticks  : "
+            f"{[round(float(cal.x_cal.val_to_px(t)), 1) for t in meta.x_axis.ticks[:12]]}"
+        ),
+        (
+            f"Y-Cal: method={cal.y_cal.method} side={cal.y_cal.tick_side or '-'} "
+            f"matched={cal.y_cal.matched_ticks} rms={cal.y_cal.tick_residual_px:.2f}px "
+            f"box=[{cal.y_cal.box_min:.4g}, {cal.y_cal.box_max:.4g}]"
+        ),
+        (
+            f"  Y detected peaks ({len(cal.y_peaks)}): "
+            f"{[round(p, 1) for p in cal.y_peaks[:12]]}"
+        ),
+        (
+            f"  Y fitted ticks  : "
+            f"{[round(float(cal.y_cal.val_to_px(t)), 1) for t in meta.y_axis.ticks[:12] if (cal.y_cal.mode != 'log10' or t > 0)]}"
+        ),
+        f"Legend boxes masked ({len(cal.legend_boxes)}): {cal.legend_boxes}",
+    ]
+
+    for idx, s in enumerate(series_list):
+        sym = str((idx + 1) % 10)
+        lines.append(
+            f"  [{sym}] {s.spec.name!r} ({s.spec.chart_type}, meta={s.spec.color_hex}, obs={rgb_to_hex(s.refined_rgb)}): "
+            f"n={len(s.x)} rmse={s.pixel_rmse:.2f}px span={s.span_coverage:.2f} "
+            f"dens={s.density_coverage:.2f} prec={s.precision:.2f}"
+        )
+
+    # Render 60x22 ASCII plot preview
+    canvas = [[" " for _ in range(grid_w)] for _ in range(grid_h)]
+
+    # Mark legend boxes with 'L'
+    for bx0, by0, bx1, by1 in cal.legend_boxes:
+        c0 = max(0, min(grid_w - 1, int(round((bx0 - pb.x_left) / pb.width * (grid_w - 1)))))
+        c1 = max(0, min(grid_w - 1, int(round((bx1 - pb.x_left) / pb.width * (grid_w - 1)))))
+        r0 = max(0, min(grid_h - 1, int(round((by0 - pb.y_top) / pb.height * (grid_h - 1)))))
+        r1 = max(0, min(grid_h - 1, int(round((by1 - pb.y_top) / pb.height * (grid_h - 1)))))
+        for rr in range(r0, r1 + 1):
+            for cc in range(c0, c1 + 1):
+                canvas[rr][cc] = "L"
+
+    # Plot extracted series points
+    for idx, s in enumerate(series_list):
+        sym = str((idx + 1) % 10)
+        if s.spec.chart_type == "bar":
+            r_base = max(0, min(grid_h - 1, int(round((s.baseline_y_px - pb.y_top) / pb.height * (grid_h - 1)))))
+            for px, py in zip(s.px, s.py):
+                cc = max(0, min(grid_w - 1, int(round((px - pb.x_left) / pb.width * (grid_w - 1)))))
+                rr = max(0, min(grid_h - 1, int(round((py - pb.y_top) / pb.height * (grid_h - 1)))))
+                for r_step in range(min(rr, r_base), max(rr, r_base) + 1):
+                    cur = canvas[r_step][cc]
+                    canvas[r_step][cc] = sym if cur in (" ", "L") else ("*" if cur != sym else sym)
+        else:
+            for px, py in zip(s.px, s.py):
+                cc = max(0, min(grid_w - 1, int(round((px - pb.x_left) / pb.width * (grid_w - 1)))))
+                rr = max(0, min(grid_h - 1, int(round((py - pb.y_top) / pb.height * (grid_h - 1)))))
+                cur = canvas[rr][cc]
+                canvas[rr][cc] = sym if cur in (" ", "L") else ("*" if cur != sym else sym)
+
+    lines.append(f"ASCII Preview ({grid_w}x{grid_h}, L=legend, 1..9=series, *=overlap):")
+    y_top_str = f"{cal.y_cal.box_max:.3g}"
+    y_bot_str = f"{cal.y_cal.box_min:.3g}"
+    lines.append(f"{y_top_str:>8s} +" + "-" * grid_w + "+")
+    for r_i, row in enumerate(canvas):
+        prefix = f"{y_bot_str:>8s}" if r_i == grid_h - 1 else " " * 8
+        lines.append(f"{prefix} |" + "".join(row) + "|")
+    lines.append(" " * 9 + "+" + "-" * grid_w + "+")
+    x_lbl_line = f"{cal.x_cal.box_min:.4g}" + " " * max(1, grid_w - 16) + f"{cal.x_cal.box_max:.4g}"
+    lines.append(" " * 10 + x_lbl_line)
+
+    if warnings:
+        lines.append("Warnings:")
+        for w_msg in warnings:
+            lines.append(f"  - {w_msg}")
+
+    return "\n".join(lines) + "\n"
 
 
 def run_pipeline(
@@ -114,6 +260,7 @@ def run_pipeline(
     disable_legend_mask: bool = False,
     debug_dir: Path | None = None,
     case_id: str | None = None,
+    diagnose: bool = False,
 ) -> dict[str, Any]:
     rgb = load_image_rgb(image_path)
     meta = load_meta(meta_path)
@@ -125,31 +272,46 @@ def run_pipeline(
     # Primary extraction pass
     best_series = extract_all_series(rgb, meta, cal, base_delta_e=base_delta_e)
 
-    # Self-check & adaptive retry for any series with zero points or poor coverage
-    retry_deltas = [base_delta_e + 10.0, base_delta_e + 20.0]
+    # Self-check & adaptive retries:
+    # 1) Relax Delta-E when empty, low density_coverage (<0.65), or low span_coverage (<0.50)
     retries_used: list[str] = []
-    if any((len(s.x) == 0 or s.coverage < 0.35) for s in best_series):
-        for alt_de in retry_deltas:
+    needs_relax = lambda s: (len(s.x) == 0 or s.density_coverage < 0.65 or s.span_coverage < 0.50)
+    if any(needs_relax(s) for s in best_series):
+        for alt_de in (base_delta_e + 10.0, base_delta_e + 20.0):
             alt_series = extract_all_series(rgb, meta, cal, base_delta_e=alt_de)
             for idx in range(len(best_series)):
                 cur = best_series[idx]
                 cand = alt_series[idx]
-                if (len(cur.x) == 0 or cur.coverage < 0.35) and _series_quality_score(cand) > _series_quality_score(cur) + 0.05:
+                if needs_relax(cur) and _series_quality_score(cand) > _series_quality_score(cur) + 0.05:
                     best_series[idx] = cand
                     retries_used.append(f"{cand.spec.name}@dE={alt_de:.1f}")
 
-    # Secondary fallback: if any series STILL has 0 points or very low coverage and legend masking was active,
-    # retry that series without legend mask
-    if cal.legend_boxes and any((len(s.x) == 0 or s.coverage < 0.35) for s in best_series):
+    # 2) Tighten Delta-E to 18.0 when precision < 0.60 (e.g. color bleed from close series or grid)
+    if any((len(s.x) > 0 and s.precision < 0.60) for s in best_series) and base_delta_e > 18.0:
+        tight_series = extract_all_series(rgb, meta, cal, base_delta_e=18.0)
+        for idx in range(len(best_series)):
+            cur = best_series[idx]
+            cand = tight_series[idx]
+            if len(cur.x) > 0 and cur.precision < 0.60 and _series_quality_score(cand) > _series_quality_score(cur) + 0.05:
+                best_series[idx] = cand
+                retries_used.append(f"{cand.spec.name}@dE=18.0")
+
+    # 3) Retry without legend mask if span_coverage < 0.80 (or empty) AND a legend box overlaps missing x-range
+    if cal.legend_boxes and any(
+        (len(s.x) == 0 or s.span_coverage < 0.80) and _legend_overlaps_missing_x(s, cal)
+        for s in best_series
+    ):
         saved_boxes = cal.legend_boxes
         cal.legend_boxes = []
-        alt_series = extract_all_series(rgb, meta, cal, base_delta_e=base_delta_e + 10.0)
+        alt_series = extract_all_series(rgb, meta, cal, base_delta_e=base_delta_e + 6.0)
         cal.legend_boxes = saved_boxes
         for idx in range(len(best_series)):
             cur = best_series[idx]
             cand = alt_series[idx]
             if (len(cur.x) == 0 and len(cand.x) > 0) or (
-                cur.coverage < 0.35 and _series_quality_score(cand) > _series_quality_score(cur) + 0.10
+                cur.span_coverage < 0.80
+                and _legend_overlaps_missing_x(cur, cal)
+                and _series_quality_score(cand) > _series_quality_score(cur) + 0.08
             ):
                 best_series[idx] = cand
                 retries_used.append(f"{cand.spec.name}@no_legend_mask")
@@ -163,12 +325,9 @@ def run_pipeline(
     render_editable_svg(meta, cal, best_series, svg_path, img_shape=(rgb.shape[0], rgb.shape[1]))
     svg_val = validate_svg(svg_path)
 
-    overlay_path_str: str | None = None
-    if debug_dir is not None:
-        overlay_p = render_verify_overlay(rgb, cal, best_series, debug_dir / "verify_overlay.png")
-        overlay_path_str = str(overlay_p)
-
-    warnings: list[str] = []
+    warnings: list[str] = list(cal.warnings)
+    if meta.unparsed_keys:
+        warnings.append(f"Unparsed meta.json keys: {meta.unparsed_keys}")
     if not svg_val["compliant"]:
         warnings.append(f"SVG validation failed: {svg_val}")
     for s in best_series:
@@ -179,6 +338,17 @@ def run_pipeline(
             warnings.append(
                 f"Series '{s.spec.name}' has elevated pixel RMSE ({s.pixel_rmse:.2f} px); manual check advised."
             )
+
+    diag_text = build_ascii_diagnostics(meta, cal, best_series, warnings)
+
+    overlay_path_str: str | None = None
+    if debug_dir is not None:
+        overlay_p = render_verify_overlay(rgb, cal, best_series, debug_dir / "verify_overlay.png")
+        overlay_path_str = str(overlay_p)
+        (debug_dir / "diagnostics.txt").write_text(diag_text, encoding="utf-8")
+
+    if diagnose:
+        print(diag_text, file=sys.stderr)
 
     series_summary = []
     for s in best_series:
@@ -195,6 +365,8 @@ def run_pipeline(
                 "y_max": round(max(s.y), 6) if s.y else None,
                 "pixel_rmse": round(float(s.pixel_rmse), 3),
                 "coverage": round(float(s.coverage), 3),
+                "span_coverage": round(float(s.span_coverage), 3),
+                "density_coverage": round(float(s.density_coverage), 3),
                 "precision": round(float(s.precision), 3),
                 "delta_e_threshold": round(float(s.delta_e_threshold), 2),
             }
@@ -232,6 +404,7 @@ def run_pipeline(
         },
         "series": series_summary,
         "svg_validation": svg_val,
+        "unparsed_meta_keys": meta.unparsed_keys,
         "retries_used": retries_used,
         "warnings": warnings,
     }
@@ -246,7 +419,7 @@ def run_pipeline(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Digitize scientific line/bar plot images into data.csv, editable figure.svg, and result.json."
+        description="Digitize scientific line/bar/stick plot images into data.csv, editable figure.svg, and result.json."
     )
     parser.add_argument("image", type=Path, help="Input curve image (PNG or JPG)")
     parser.add_argument("meta", type=Path, help="Companion meta.json file")
@@ -267,13 +440,18 @@ def main(argv: list[str] | None = None) -> int:
         "--debug-dir",
         type=Path,
         default=None,
-        help="Optional directory to save verify_overlay.png diagnostic image",
+        help="Optional directory to save verify_overlay.png and diagnostics.txt",
     )
     parser.add_argument(
         "--case-id",
         type=str,
         default=None,
-        help="Optional case_id to record in result.json (auto-detected from sibling case.json if omitted)",
+        help="Optional case_id to record in result.json (auto-detected from nearby case.json if omitted)",
+    )
+    parser.add_argument(
+        "--diagnose",
+        action="store_true",
+        help="Print text-terminal ASCII plot preview, tick alignment, and unparsed meta keys to stderr",
     )
 
     args = parser.parse_args(argv)
@@ -287,23 +465,32 @@ def main(argv: list[str] | None = None) -> int:
         disable_legend_mask=args.no_legend_mask,
         debug_dir=args.debug_dir,
         case_id=args.case_id,
+        diagnose=args.diagnose,
     )
-    print(json.dumps({
-        "status": result["status"],
-        "total_csv_rows": result["total_csv_rows"],
-        "plot_box": result["plot_box"],
-        "svg_compliant": result["svg_validation"]["compliant"],
-        "series": [
+    print(
+        json.dumps(
             {
-                "name": s["name"],
-                "n": s["num_points"],
-                "px_rmse": s["pixel_rmse"],
-                "cov": s["coverage"],
-            }
-            for s in result["series"]
-        ],
-        "warnings": result["warnings"],
-    }, ensure_ascii=False))
+                "status": result["status"],
+                "total_csv_rows": result["total_csv_rows"],
+                "plot_box": result["plot_box"],
+                "svg_compliant": result["svg_validation"]["compliant"],
+                "unparsed_meta_keys": result["unparsed_meta_keys"],
+                "series": [
+                    {
+                        "name": s["name"],
+                        "n": s["num_points"],
+                        "px_rmse": s["pixel_rmse"],
+                        "span": s["span_coverage"],
+                        "dens": s["density_coverage"],
+                        "prec": s["precision"],
+                    }
+                    for s in result["series"]
+                ],
+                "warnings": result["warnings"],
+            },
+            ensure_ascii=False,
+        )
+    )
     return 0 if result["svg_validation"]["compliant"] else 1
 
 

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Plot-box detection, legend masking, tick-mark alignment, and 3-mode coordinate calibration.
+Plot-box detection, legend masking, bidirectional tick-mark alignment, and 3-mode coordinate calibration.
 
 Supports:
-  - Closed 4-spine plot boxes AND open L-frame (despined) axes
-  - Tinted panel backgrounds (fallback when spines are absent)
-  - Automatic framed & frameless in-plot legend box detection
-  - Outward/inward tick-mark detection for inset axis margins (e.g. matplotlib 5% default padding)
+  - Closed 4-spine plot boxes, open L-frame (despined) axes, offset L-corners (Prism/seaborn),
+    bottom-spine-only bar charts, and dark-background plots
+  - Tinted panel backgrounds with white gridlines (e.g. seaborn darkgrid / ggplot2)
+  - Automatic framed & frameless in-plot legend box detection with series-color & grid-cell guards
+  - Bidirectional (outward + inward) tick-mark detection with dense log minor-tick peak splitting
   - X-axis linear calibration
   - Y-axis 3-mode calibration: linear, log10, and height_ratio (plot-box relative height)
 """
@@ -31,6 +32,24 @@ def _rgb_to_gray(rgb: np.ndarray) -> np.ndarray:
     """Convert RGB image [H, W, 3] to float32 luminance matching Rec.601 / OpenCV RGB2GRAY."""
     f = rgb.astype(np.float32)
     return 0.299 * f[:, :, 0] + 0.587 * f[:, :, 1] + 0.114 * f[:, :, 2]
+
+
+def _rgb_to_lab_fast(rgb: np.ndarray) -> np.ndarray:
+    """Convert uint8 RGB array [..., 3] to float32 CIE Lab (D65)."""
+    c = rgb.astype(np.float32) / 255.0
+    lin = np.where(c > 0.04045, np.power((c + 0.055) / 1.055, 2.4), c / 12.92)
+    r, g, b = lin[..., 0], lin[..., 1], lin[..., 2]
+    x = (0.412453 * r + 0.357580 * g + 0.180423 * b) / 0.950456
+    y = 0.212671 * r + 0.715160 * g + 0.072169 * b
+    z = (0.019334 * r + 0.119193 * g + 0.950227 * b) / 1.088754
+    eps = 0.008856
+    fx = np.where(x > eps, np.cbrt(np.maximum(x, 0.0)), 7.787 * x + 16.0 / 116.0)
+    fy = np.where(y > eps, np.cbrt(np.maximum(y, 0.0)), 7.787 * y + 16.0 / 116.0)
+    fz = np.where(z > eps, np.cbrt(np.maximum(z, 0.0)), 7.787 * z + 16.0 / 116.0)
+    L = np.where(y > eps, 116.0 * fy - 16.0, 903.3 * y)
+    a = 500.0 * (fx - fy)
+    bb = 200.0 * (fy - fz)
+    return np.stack([L, a, bb], axis=-1).astype(np.float32)
 
 
 def _binary_dilate_np(mask: np.ndarray, kh: int, kw: int) -> np.ndarray:
@@ -85,7 +104,11 @@ def _connected_components_stats(
         return 1, np.zeros(b.shape, dtype=np.int32), [(0, 0, b.shape[1], b.shape[0], b.size)]
 
     if _ndi is not None:
-        struct = np.ones((3, 3), dtype=int) if connectivity == 8 else np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=int)
+        struct = (
+            np.ones((3, 3), dtype=int)
+            if connectivity == 8
+            else np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=int)
+        )
         labeled, n_fg = _ndi.label(b, structure=struct)
         counts = np.bincount(labeled.ravel())
         slices = _ndi.find_objects(labeled)
@@ -95,7 +118,15 @@ def _connected_components_stats(
                 stats.append((0, 0, 0, 0, 0))
             else:
                 sy, sx = sl
-                stats.append((int(sx.start), int(sy.start), int(sx.stop - sx.start), int(sy.stop - sy.start), int(counts[idx])))
+                stats.append(
+                    (
+                        int(sx.start),
+                        int(sy.start),
+                        int(sx.stop - sx.start),
+                        int(sy.stop - sy.start),
+                        int(counts[idx]),
+                    )
+                )
         return int(n_fg + 1), labeled, stats
 
     # Pure-Python/NumPy BFS fallback when scipy is unavailable
@@ -182,6 +213,7 @@ class AxisCalibration:
     method: str = "box_limits"
     matched_ticks: int = 0
     tick_residual_px: float = 0.0
+    tick_side: str = ""
 
     def px_to_val(self, px: float | np.ndarray) -> float | np.ndarray:
         u = self.slope * px + self.intercept
@@ -202,7 +234,7 @@ class AxisCalibration:
         return px if isinstance(px, np.ndarray) else float(px)
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "mode": self.mode,
             "box_min": float(self.box_min),
             "box_max": float(self.box_max),
@@ -210,6 +242,9 @@ class AxisCalibration:
             "matched_ticks": self.matched_ticks,
             "tick_residual_px": round(float(self.tick_residual_px), 3),
         }
+        if self.tick_side:
+            d["tick_side"] = self.tick_side
+        return d
 
 
 @dataclass
@@ -219,6 +254,9 @@ class CalibrationResult:
     y_cal: AxisCalibration
     legend_boxes: list[tuple[int, int, int, int]] = field(default_factory=list)  # (x0, y0, x1, y1)
     bg_rgb: tuple[int, int, int] = (255, 255, 255)
+    x_peaks: list[float] = field(default_factory=list)
+    y_peaks: list[float] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 def _longest_run_with_gaps(mask_1d: np.ndarray, max_gap: int = 3) -> tuple[int, int, int]:
@@ -255,10 +293,9 @@ def _longest_run_with_gaps(mask_1d: np.ndarray, max_gap: int = 3) -> tuple[int, 
     return best_start, best_end, best_count
 
 
-def _estimate_background_rgb(rgb: np.ndarray) -> tuple[int, int, int]:
-    """Estimate background color from bright border/interior median."""
+def _estimate_border_bg_rgb(rgb: np.ndarray) -> tuple[int, int, int]:
+    """Estimate outer image margin background color."""
     h, w = rgb.shape[:2]
-    # Sample image corners & margins + interior
     strips = np.concatenate(
         [
             rgb[: max(4, h // 20), :].reshape(-1, 3),
@@ -272,23 +309,65 @@ def _estimate_background_rgb(rgb: np.ndarray) -> tuple[int, int, int]:
     return (int(round(med[0])), int(round(med[1])), int(round(med[2])))
 
 
-def _refine_line_subpixel(dark_map: np.ndarray, pos: int, span_a: int, span_b: int, horizontal: bool) -> float:
-    """Darkness-weighted sub-pixel center of a 1-3px thick spine."""
-    h, w = dark_map.shape
+def _estimate_plot_interior_bg_rgb(rgb: np.ndarray, plot_box: PlotBox) -> tuple[int, int, int]:
+    """
+    Estimate background RGB W from the plot-box interior mode.
+    Handles white (#ffffff), tinted (#eaeaf2 / #ebebeb), and dark panels accurately.
+    """
+    h, w = rgb.shape[:2]
+    xl = max(0, int(round(plot_box.x_left)) + 4)
+    xr = min(w, int(round(plot_box.x_right)) - 4)
+    yt = max(0, int(round(plot_box.y_top)) + 4)
+    yb = min(h, int(round(plot_box.y_bottom)) - 4)
+    if xr - xl < 16 or yb - yt < 16:
+        return _estimate_border_bg_rgb(rgb)
+
+    roi = rgb[yt:yb, xl:xr]
+    # Subsample if huge for speed
+    step = max(1, int(math.sqrt(roi.shape[0] * roi.shape[1] / 25000.0)))
+    pts = roi[::step, ::step, :].reshape(-1, 3)
+    # Quantize to 4-unit bins to find dominant interior mode (resistant to JPEG noise)
+    q = (pts.astype(np.int32) // 4)
+    codes = q[:, 0] * 4096 + q[:, 1] * 64 + q[:, 2]
+    uniq, counts = np.unique(codes, return_counts=True)
+    if len(uniq) == 0:
+        return _estimate_border_bg_rgb(rgb)
+    dom_code = int(uniq[int(np.argmax(counts))])
+    dom_pts = pts[codes == dom_code]
+    med = np.median(dom_pts, axis=0)
+    return (int(round(med[0])), int(round(med[1])), int(round(med[2])))
+
+
+def _compute_bg_lum_and_contrast(gray: np.ndarray) -> tuple[float, np.ndarray, bool]:
+    """
+    Compute background luminance and contrast map.
+    Supports both light backgrounds (bg_lum >= 128) and dark backgrounds (bg_lum < 128).
+    Returns (bg_lum, contrast_map, is_dark_bg).
+    """
+    med_lum = float(np.median(gray))
+    if med_lum < 128.0:
+        bg_lum = float(np.percentile(gray, 8))
+        return bg_lum, np.abs(gray - bg_lum), True
+    bg_lum = float(np.percentile(gray, 95))
+    return bg_lum, np.maximum(0.0, bg_lum - gray), False
+
+
+def _refine_line_subpixel(contrast_map: np.ndarray, pos: int, span_a: int, span_b: int, horizontal: bool) -> float:
+    """Contrast-weighted sub-pixel center of a 1-3px thick spine."""
+    h, w = contrast_map.shape
     if horizontal:
         y0 = max(0, pos - 2)
         y1 = min(h, pos + 3)
-        band = dark_map[y0:y1, max(0, span_a) : min(w, span_b + 1)]
+        band = contrast_map[y0:y1, max(0, span_a) : min(w, span_b + 1)]
         weights = band.mean(axis=1)
         coords = np.arange(y0, y1, dtype=np.float64)
     else:
         x0 = max(0, pos - 2)
         x1 = min(w, pos + 3)
-        band = dark_map[max(0, span_a) : min(h, span_b + 1), x0:x1]
+        band = contrast_map[max(0, span_a) : min(h, span_b + 1), x0:x1]
         weights = band.mean(axis=0)
         coords = np.arange(x0, x1, dtype=np.float64)
 
-    # Subtract local baseline so background doesn't pull centroid
     w_adj = np.maximum(0.0, weights - np.min(weights))
     total = float(w_adj.sum())
     if total <= 1e-6:
@@ -299,7 +378,11 @@ def _refine_line_subpixel(dark_map: np.ndarray, pos: int, span_a: int, span_b: i
 def detect_plot_box(rgb: np.ndarray, hint: tuple[float, float, float, float] | None = None) -> PlotBox:
     """
     Detect the main plot box (x_left, x_right, y_top, y_bottom) in pixel coordinates.
-    Handles closed 4-spine boxes, open L-frame axes, and gray/dark spines.
+    Handles:
+      - Closed 4-spine boxes, open L-frame axes, offset L-corners (Prism/seaborn)
+      - Dark backgrounds with light spines
+      - Bottom-spine-only bar charts
+      - Tinted panel backgrounds with white gridlines (ggplot2/seaborn darkgrid)
     """
     h, w = rgb.shape[:2]
     if hint is not None:
@@ -308,79 +391,102 @@ def detect_plot_box(rgb: np.ndarray, hint: tuple[float, float, float, float] | N
             return PlotBox(xl, xr, yt, yb, True, True, method="meta_hint")
 
     gray = _rgb_to_gray(rgb)
-    # Neutrality mask: spines are near-achromatic (low saturation / channel spread)
     rgb_f = rgb.astype(np.float32)
     chroma = rgb_f.max(axis=2) - rgb_f.min(axis=2)
-    bg_lum = float(np.percentile(gray, 95))
-    darkness = np.maximum(0.0, bg_lum - gray)
+    _, contrast, _ = _compute_bg_lum_and_contrast(gray)
 
-    # Spine pixel candidate: darker than background by >= 35 AND near-neutral (chroma <= 45)
-    # Try strict threshold first (ignores faint gridlines), relax if needed
-    best_box: PlotBox | None = None
+    corner_tol = max(12, int(round(0.06 * min(w, h))))
+
+    def cluster_lines(lines: list[tuple[int, int, int, float]]) -> list[tuple[int, int, int, float]]:
+        if not lines:
+            return []
+        lines = sorted(lines, key=lambda t: t[0])
+        groups: list[list[tuple[int, int, int, float]]] = [[lines[0]]]
+        for item in lines[1:]:
+            if item[0] - groups[-1][-1][0] <= 4:
+                groups[-1].append(item)
+            else:
+                groups.append([item])
+        merged = []
+        for grp in groups:
+            best = max(grp, key=lambda t: (t[2] - t[1]) * (0.5 + t[3] / 255.0))
+            merged.append(best)
+        return merged
+
+    # Score candidate boxes GLOBALLY across thresholds (75, 45, 28) instead of returning immediately at d=75
+    global_best_score = -1.0
+    global_best_box: PlotBox | None = None
+    best_bottom_only: tuple[float, PlotBox] | None = None
+
     for dark_thresh in (75.0, 45.0, 28.0):
-        spine_mask = (darkness >= dark_thresh) & (chroma <= 45.0)
-        # Allow tiny 1px dilation across width to merge anti-aliased thin lines? No, scan 1px + 3px max
-        # Scan horizontal line candidates
-        h_lines: list[tuple[int, int, int, float]] = []  # (y, x0, x1, darkness_score)
+        spine_mask = (contrast >= dark_thresh) & (chroma <= 45.0)
+        h_lines: list[tuple[int, int, int, float]] = []
         min_h_len = int(0.35 * w)
         for y in range(max(2, int(0.01 * h)), min(h - 2, int(0.99 * h))):
-            # Check row y (or max of y-1..y+1? keep exact row to avoid blurring, use small gap)
-            s, e, cnt = _longest_run_with_gaps(spine_mask[y, :], max_gap=4)
+            s, e, cnt = _longest_run_with_gaps(spine_mask[y, :], max_gap=10)
             span = e - s + 1
             if span >= min_h_len and cnt >= 0.72 * span:
-                mean_d = float(darkness[y, s : e + 1].mean())
+                mean_d = float(contrast[y, s : e + 1].mean())
                 h_lines.append((y, s, e, mean_d))
 
-        # Scan vertical line candidates
-        v_lines: list[tuple[int, int, int, float]] = []  # (x, y0, y1, darkness_score)
+        v_lines: list[tuple[int, int, int, float]] = []
         min_v_len = int(0.30 * h)
         for x in range(max(2, int(0.01 * w)), min(w - 2, int(0.99 * w))):
-            s, e, cnt = _longest_run_with_gaps(spine_mask[:, x], max_gap=4)
+            s, e, cnt = _longest_run_with_gaps(spine_mask[:, x], max_gap=10)
             span = e - s + 1
             if span >= min_v_len and cnt >= 0.72 * span:
-                mean_d = float(darkness[s : e + 1, x].mean())
+                mean_d = float(contrast[s : e + 1, x].mean())
                 v_lines.append((x, s, e, mean_d))
-
-        # Cluster adjacent duplicate rows/cols (from 2-3px thick spines)
-        def cluster_lines(lines: list[tuple[int, int, int, float]]) -> list[tuple[int, int, int, float]]:
-            if not lines:
-                return []
-            lines = sorted(lines, key=lambda t: t[0])
-            groups: list[list[tuple[int, int, int, float]]] = [[lines[0]]]
-            for item in lines[1:]:
-                if item[0] - groups[-1][-1][0] <= 4:
-                    groups[-1].append(item)
-                else:
-                    groups.append([item])
-            merged = []
-            for grp in groups:
-                # Pick sharpest / darkest line in cluster, with widest span
-                best = max(grp, key=lambda t: (t[2] - t[1]) * (0.5 + t[3] / 255.0))
-                merged.append(best)
-            return merged
 
         h_cand = cluster_lines(h_lines)
         v_cand = cluster_lines(v_lines)
 
-        if not h_cand or not v_cand:
-            continue
-
-        # Find best bottom-left L-junction (x_left in left half, y_bottom in lower half)
         left_cands = [v for v in v_cand if v[0] <= 0.45 * w]
         bottom_cands = [hl for hl in h_cand if hl[0] >= 0.50 * h]
 
-        best_score = -1.0
+        # Track bottom-spine-only candidate (for despined bar charts with no vertical left spine)
+        if bottom_cands and not left_cands:
+            for yb, bx0, bx1, bd in bottom_cands:
+                if bx1 - bx0 < 0.40 * w:
+                    continue
+                # Infer y_top from upper horizontal gridlines or foreground data extent above yb
+                upper_hs = [ht for ht in h_cand if ht[0] < yb - 0.25 * h and abs(ht[1] - bx0) <= corner_tol]
+                if upper_hs:
+                    yt_est = min(ht[0] for ht in upper_hs)
+                else:
+                    fg_above = ((contrast[: max(1, yb - 4), bx0 : bx1 + 1] >= 25.0) | (chroma[: max(1, yb - 4), bx0 : bx1 + 1] >= 25.0))
+                    fg_rows = np.flatnonzero(fg_above.any(axis=1))
+                    yt_est = max(int(0.05 * h), int(fg_rows[0]) - 8) if len(fg_rows) > 0 else int(0.10 * h)
+                if yb - yt_est >= 0.25 * h:
+                    yb_f = _refine_line_subpixel(contrast, yb, bx0, bx1, horizontal=True)
+                    cand_b = PlotBox(
+                        x_left=float(bx0),
+                        x_right=float(bx1),
+                        y_top=float(yt_est),
+                        y_bottom=yb_f,
+                        has_top_spine=False,
+                        has_right_spine=False,
+                        method=f"bottom_spine_only_d{int(dark_thresh)}",
+                    )
+                    b_score = ((bx1 - bx0) / float(w)) * (bd / 255.0)
+                    if best_bottom_only is None or b_score > best_bottom_only[0]:
+                        best_bottom_only = (b_score, cand_b)
+
+        if not left_cands or not bottom_cands:
+            continue
+
         for vl in left_cands:
             xl, ly0, ly1, ld = vl
             for hb in bottom_cands:
                 yb, bx0, bx1, bd = hb
-                # Check if they form a corner near (xl, yb)
-                if abs(bx0 - xl) > 12 or abs(ly1 - yb) > 12:
+                # Allow tight corners or slightly offset Prism/seaborn L-corners
+                dx_c = abs(bx0 - xl)
+                dy_c = abs(ly1 - yb)
+                if dx_c > corner_tol or dy_c > corner_tol:
                     continue
                 if bx1 - xl < 0.35 * w or yb - ly0 < 0.30 * h:
                     continue
 
-                # Look for matching top spine near ly0 and right spine near bx1
                 xr = bx1
                 yt = ly0
                 has_top = False
@@ -388,46 +494,49 @@ def detect_plot_box(rgb: np.ndarray, hint: tuple[float, float, float, float] | N
 
                 for ht in h_cand:
                     ty, tx0, tx1, td = ht
-                    if ty < yb - 0.30 * h and abs(tx0 - xl) <= 12 and abs(tx1 - bx1) <= 12:
-                        if abs(ty - ly0) <= 12 or (not has_top and ty <= ly0 + 12):
+                    if ty < yb - 0.30 * h and abs(tx0 - xl) <= corner_tol and abs(tx1 - bx1) <= corner_tol:
+                        if abs(ty - ly0) <= corner_tol or (not has_top and ty <= ly0 + 12):
                             yt = ty
                             has_top = True
                             break
 
                 for vr in reversed(v_cand):
                     rx, ry0, ry1, rd = vr
-                    if rx > xl + 0.35 * w and abs(ry1 - yb) <= 12 and abs(ry0 - yt) <= 12:
-                        if abs(rx - bx1) <= 12 or (not has_right and rx >= bx1 - 12):
+                    if rx > xl + 0.35 * w and abs(ry1 - yb) <= corner_tol and abs(ry0 - yt) <= corner_tol:
+                        if abs(rx - bx1) <= corner_tol or (not has_right and rx >= bx1 - 12):
                             xr = rx
                             has_right = True
                             break
 
                 area_frac = ((xr - xl) * (yb - yt)) / float(w * h)
-                # Prefer full 4-spine box, strong darkness, and realistic plot area (0.25..0.88)
                 spine_bonus = (1.0 if has_top else 0.0) + (1.0 if has_right else 0.0)
-                # Slightly penalize outer image frame very close to border (< 5px)
                 border_penalty = 0.4 if (xl < 5 or yb > h - 5 or yt < 5 or xr > w - 5) else 1.0
+                # Mild preference for tight corners over offset corners
+                corner_bonus = 1.0 if (dx_c <= 12 and dy_c <= 12) else 0.88
+                # Balance darkness and area so light-gray full spines beat tiny dark inner boxes
+                contrast_factor = 0.35 + 0.65 * min(1.0, (ld + bd) / 360.0)
                 score = (
                     border_penalty
-                    * (0.4 + area_frac)
+                    * corner_bonus
+                    * (0.25 + area_frac)
                     * (1.0 + 0.25 * spine_bonus)
-                    * ((ld + bd) / 255.0)
+                    * contrast_factor
                 )
-                if score > best_score:
-                    best_score = score
-                    xl_f = _refine_line_subpixel(darkness, xl, yt, yb, horizontal=False)
-                    yb_f = _refine_line_subpixel(darkness, yb, xl, xr, horizontal=True)
+                if score > global_best_score:
+                    global_best_score = score
+                    xl_f = _refine_line_subpixel(contrast, xl, yt, yb, horizontal=False)
+                    yb_f = _refine_line_subpixel(contrast, yb, xl, xr, horizontal=True)
                     xr_f = (
-                        _refine_line_subpixel(darkness, xr, yt, yb, horizontal=False)
+                        _refine_line_subpixel(contrast, xr, yt, yb, horizontal=False)
                         if has_right
                         else float(xr)
                     )
                     yt_f = (
-                        _refine_line_subpixel(darkness, yt, xl, xr, horizontal=True)
+                        _refine_line_subpixel(contrast, yt, xl, xr, horizontal=True)
                         if has_top
                         else float(yt)
                     )
-                    best_box = PlotBox(
+                    global_best_box = PlotBox(
                         x_left=xl_f,
                         x_right=xr_f,
                         y_top=yt_f,
@@ -436,14 +545,17 @@ def detect_plot_box(rgb: np.ndarray, hint: tuple[float, float, float, float] | N
                         has_right_spine=has_right,
                         method=f"spine_detection_d{int(dark_thresh)}",
                     )
-        if best_box is not None:
-            return best_box
 
-    # Fallback: tinted panel background detection (e.g. seaborn / ggplot2 without spines)
-    bg_rgb = np.array(_estimate_background_rgb(rgb), dtype=np.float32)
+    if global_best_box is not None:
+        return global_best_box
+
+    # Fallback 1: tinted panel background detection (e.g. seaborn darkgrid / ggplot2 without spines)
+    bg_rgb = np.array(_estimate_border_bg_rgb(rgb), dtype=np.float32)
     diff = np.linalg.norm(rgb_f - bg_rgb[None, None, :], axis=2)
-    panel_mask = (diff >= 8.0) & (diff <= 60.0) & (chroma <= 25.0)
-    num_lbl, _, stats = _connected_components_stats(panel_mask, connectivity=8)
+    panel_mask = (diff >= 8.0) & (diff <= 65.0) & (chroma <= 28.0)
+    # Close white gridlines so seaborn/ggplot2 panels are not shattered into grid cells
+    panel_closed = _binary_close(panel_mask, 7, 7)
+    num_lbl, _, stats = _connected_components_stats(panel_closed, connectivity=8)
     if num_lbl > 1:
         best_idx = max(range(1, num_lbl), key=lambda i: stats[i][4])
         px0, py0, pw, ph, area = stats[best_idx]
@@ -458,6 +570,10 @@ def detect_plot_box(rgb: np.ndarray, hint: tuple[float, float, float, float] | N
                 method="tinted_panel_fallback",
             )
 
+    # Fallback 2: bottom-spine-only bar chart
+    if best_bottom_only is not None:
+        return best_bottom_only[1]
+
     # Last-resort margin fallback
     return PlotBox(
         x_left=0.12 * w,
@@ -470,6 +586,46 @@ def detect_plot_box(rgb: np.ndarray, hint: tuple[float, float, float, float] | N
     )
 
 
+def _box_has_series_color(
+    roi_lab: np.ndarray,
+    series_labs: list[np.ndarray],
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    bg_lab: np.ndarray,
+    delta_e_max: float = 42.0,
+) -> bool:
+    """
+    Verify that a candidate legend box actually contains pixels matching at least one series color
+    (within Delta-E <= delta_e_max, distinct from background), preventing text-only annotations
+    or bar value labels from being falsely masked as legends.
+    """
+    if not series_labs:
+        return True
+    patch = roi_lab[y0:y1, x0:x1]
+    if patch.size == 0:
+        return False
+    bg_dist = np.linalg.norm(patch - bg_lab[None, None, :], axis=2)
+    non_bg = bg_dist >= 12.0
+    if not non_bg.any():
+        return False
+
+    for s_lab in series_labs:
+        is_neutral = math.hypot(float(s_lab[1]), float(s_lab[2])) < 14.0
+        d = np.linalg.norm(patch - s_lab[None, None, :], axis=2)
+        if is_neutral:
+            # Neutral/black series: require a horizontal swatch-like run of dark neutral pixels
+            m = non_bg & (d <= delta_e_max)
+            if int(m.sum()) >= 12:
+                return True
+        else:
+            m = non_bg & (d <= delta_e_max)
+            if int(m.sum()) >= 6:
+                return True
+    return False
+
+
 def detect_legend_boxes(
     rgb: np.ndarray,
     plot_box: PlotBox,
@@ -478,7 +634,7 @@ def detect_legend_boxes(
     """
     Detect in-plot legend boxes (both framed and frameless) so colored legend swatches
     are excluded from curve/bar extraction.
-    Returns list of (x0, y0, x1, y1) rectangles in full-image pixel coordinates.
+    Includes strict guards against grid-cell false positives and value-label annotations.
     """
     xl = int(round(plot_box.x_left)) + 4
     xr = int(round(plot_box.x_right)) - 4
@@ -490,14 +646,21 @@ def detect_legend_boxes(
     roi = rgb[yt:yb, xl:xr]
     rh, rw = roi.shape[:2]
     gray = _rgb_to_gray(roi)
-    bg_lum = float(np.percentile(gray, 92))
-    darkness = np.maximum(0.0, bg_lum - gray)
+    bg_lum, contrast, _ = _compute_bg_lum_and_contrast(gray)
     chroma = roi.astype(np.float32).max(axis=2) - roi.astype(np.float32).min(axis=2)
+
+    # Precompute Lab ROI & series prototypes for series-color verification
+    roi_lab = _rgb_to_lab_fast(roi)
+    bg_rgb_est = _estimate_plot_interior_bg_rgb(rgb, plot_box)
+    bg_lab = _rgb_to_lab_fast(np.array([[bg_rgb_est]], dtype=np.uint8))[0, 0]
+    series_labs = [
+        _rgb_to_lab_fast(np.array([[srgb]], dtype=np.uint8))[0, 0] for srgb in series_rgbs
+    ]
 
     boxes: list[tuple[int, int, int, int]] = []
 
-    # Precompute small text-glyph mask once (used to distinguish real legend boxes from empty/curve grid cells)
-    dark_text = (darkness >= 70.0) & (chroma <= 35.0)
+    # Precompute small text-glyph mask once
+    dark_text = (contrast >= 65.0) & (chroma <= 38.0)
     n_cc, cc_lbl, cc_stats = _connected_components_stats(dark_text, connectivity=8)
     glyph_mask = np.zeros(dark_text.shape, dtype=bool)
     glyph_centers: list[tuple[int, int]] = []
@@ -508,21 +671,25 @@ def detect_legend_boxes(
             glyph_centers.append((int(cx + cw // 2), int(cy + ch // 2)))
 
     # 1) Framed legend box detection via neutral rectangular borders inside plot ROI
-    border_mask = (darkness >= 18.0) & (chroma <= 30.0)
-    # Close small 1-2px gaps in rounded legend borders
+    border_mask = (contrast >= 18.0) & (chroma <= 30.0)
+    # Identify full-span gridline rows/cols (>75% of ROI span) so grid cells are never mistaken for legend frames
+    full_span_rows = border_mask.mean(axis=1) > 0.75
+    full_span_cols = border_mask.mean(axis=0) > 0.75
+
     closed = _binary_close(border_mask, 3, 3)
 
-    # Gather candidate bounding rects from BOTH foreground border components AND enclosed background holes
-    # (equivalent to OpenCV RETR_LIST so legend frames touched by gridlines/curves remain detectable).
     cand_rects: list[tuple[int, int, int, int]] = []
     n_fg, _, fg_stats = _connected_components_stats(closed, connectivity=8)
     for i in range(1, n_fg):
         x, y, bw, bh, _ = fg_stats[i]
+        if bw > int(0.75 * rw) or bh > int(0.75 * rh):
+            continue
         cand_rects.append((x, y, bw, bh))
     n_bg, _, bg_stats = _connected_components_stats(~closed, connectivity=4)
     for i in range(1, n_bg):
         hx, hy, hbw, hbh, _ = bg_stats[i]
-        # Expand enclosed hole by 1px on each side to include its surrounding border
+        if hbw > int(0.75 * rw) or hbh > int(0.75 * rh):
+            continue
         ex = max(0, hx - 1)
         ey = max(0, hy - 1)
         ex1 = min(rw, hx + hbw + 1)
@@ -530,12 +697,24 @@ def detect_legend_boxes(
         cand_rects.append((ex, ey, ex1 - ex, ey1 - ey))
 
     for x, y, bw, bh in cand_rects:
-        # Legend box size constraints
         if bw < max(45, int(0.08 * rw)) or bw > int(0.55 * rw):
             continue
         if bh < max(18, int(0.05 * rh)) or bh > int(0.45 * rh):
             continue
-        # Verify rectangularity: perimeter pixels along all 4 edges of the bounding rect
+
+        # Reject grid cells bounded by full-span gridlines on >= 2 sides
+        grid_sides = 0
+        if full_span_rows[y : min(rh, y + 3)].any():
+            grid_sides += 1
+        if full_span_rows[max(0, y + bh - 3) : y + bh].any():
+            grid_sides += 1
+        if full_span_cols[x : min(rw, x + 3)].any():
+            grid_sides += 1
+        if full_span_cols[max(0, x + bw - 3) : x + bw].any():
+            grid_sides += 1
+        if grid_sides >= 2:
+            continue
+
         top_edge = border_mask[y : min(rh, y + 3), x : x + bw].any(axis=0)
         bot_edge = border_mask[max(0, y + bh - 3) : y + bh, x : x + bw].any(axis=0)
         lft_edge = border_mask[y : y + bh, x : min(rw, x + 3)].any(axis=1)
@@ -550,21 +729,22 @@ def detect_legend_boxes(
         if edge_cov < 0.72:
             continue
 
-        # Must actually contain text glyphs inside (never match empty grid cells or curves)
         glyphs_inside = sum(
             1 for gx, gy in glyph_centers if (x + 3 <= gx <= x + bw - 3 and y + 3 <= gy <= y + bh - 3)
         )
         if glyphs_inside < 3:
             continue
 
-        # Check interior: mostly bright background (>50%) AND reasonable dark text density
-        inner = gray[y + 3 : y + bh - 3, x + 3 : x + bw - 3]
+        # Must contain pixels matching at least one series color (within Delta-E <= 42)
+        if not _box_has_series_color(roi_lab, series_labs, x + 2, y + 2, x + bw - 2, y + bh - 2, bg_lab):
+            continue
+
+        inner = contrast[y + 3 : y + bh - 3, x + 3 : x + bw - 3]
         if inner.size == 0:
             continue
-        bright_frac = float((inner >= bg_lum - 25.0).mean())
-        dark_text_frac = float((inner < bg_lum - 50.0).mean())
-        if bright_frac >= 0.50 and 0.015 <= dark_text_frac <= 0.45:
-            # Pad slightly by 3px to cover the legend border & anti-aliasing
+        bg_frac = float((inner <= 25.0).mean())
+        dark_text_frac = float((inner >= 50.0).mean())
+        if bg_frac >= 0.50 and 0.015 <= dark_text_frac <= 0.45:
             bx0 = max(xl, xl + x - 3)
             by0 = max(yt, yt + y - 3)
             bx1 = min(xr, xl + x + bw + 3)
@@ -572,7 +752,6 @@ def detect_legend_boxes(
             boxes.append((bx0, by0, bx1, by1))
 
     if boxes:
-        # Keep non-duplicate outermost legend box(es)
         boxes.sort(key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
         merged_boxes: list[tuple[int, int, int, int]] = []
         for b in boxes:
@@ -584,7 +763,6 @@ def detect_legend_boxes(
         return merged_boxes
 
     # 2) Frameless legend fallback: look near corners for short horizontal swatch + dark text cluster
-    # Dilate horizontally (5 rows x 19 cols) to group glyphs into text lines (words/legend labels)
     text_lines = _binary_dilate(glyph_mask, 5, 19)
     n_tl, _, tl_stats = _connected_components_stats(text_lines, connectivity=8)
 
@@ -600,17 +778,18 @@ def detect_legend_boxes(
         in_x_edge = (tx < corner_margin_x) or (tx + tw > rw - corner_margin_x)
         if not (in_y_edge and in_x_edge):
             continue
-        # Scan left of text for legend handle/swatch (wide enough for 150-300dpi handles)
         sx0 = max(0, tx - swatch_lookback)
         sx1 = max(0, tx - 2)
         if sx1 - sx0 < 12:
             continue
-        swatch_dark = darkness[ty : ty + th, sx0:sx1]
+        swatch_dark = contrast[ty : ty + th, sx0:sx1]
         swatch_chroma = chroma[ty : ty + th, sx0:sx1]
         swatch_fg = (swatch_dark >= 35.0) | (swatch_chroma >= 30.0)
         fg_frac = float(swatch_fg.mean())
         if 0.03 <= fg_frac <= 0.70:
-            # Find actual leftmost swatch column inside the lookback strip + generous padding
+            # Verify the swatch strip actually matches at least one series color!
+            if not _box_has_series_color(roi_lab, series_labs, sx0, ty, sx1, ty + th, bg_lab):
+                continue
             fg_cols = np.flatnonzero(swatch_fg.any(axis=0))
             actual_sx0 = max(0, sx0 + int(fg_cols[0]) - 6) if len(fg_cols) > 0 else sx0
             text_rects.append((actual_sx0, max(0, ty - 5), min(rw, tx + tw + 6), min(rh, ty + th + 5)))
@@ -626,95 +805,177 @@ def detect_legend_boxes(
     return boxes
 
 
-def _detect_spine_ticks(
-    darkness: np.ndarray,
+def _extract_tick_peaks_from_strip(
+    strip_mask: np.ndarray,
+    strip_contrast: np.ndarray,
+    offset: int,
+    horizontal_axis: bool,
+) -> list[tuple[float, float]]:
+    """
+    Extract sub-pixel tick peaks as (position_px, strength) from a narrow strip adjacent to a spine.
+    `strength` in (0, 1] measures how far the tick extends across the strip (distinguishing longer
+    major ticks from shorter minor ticks on dense log axes!).
+    Automatically skips rows/cols that belong to the spine itself (mean >= 0.55)
+    and splits wide active runs (width 5..16, e.g. dense log minor ticks) via local maxima.
+    """
+    if strip_mask.size == 0:
+        return []
+
+    if horizontal_axis:
+        keep_rows = strip_mask.mean(axis=1) < 0.55
+        if not keep_rows.any():
+            return []
+        m_sub = strip_mask[keep_rows, :]
+        c_sub = strip_contrast[keep_rows, :]
+        prof = m_sub.mean(axis=0)
+        c_prof = c_sub.mean(axis=0)
+    else:
+        keep_cols = strip_mask.mean(axis=0) < 0.55
+        if not keep_cols.any():
+            return []
+        m_sub = strip_mask[:, keep_cols]
+        c_sub = strip_contrast[:, keep_cols]
+        prof = m_sub.mean(axis=1)
+        c_prof = c_sub.mean(axis=1)
+
+    active = prof >= 0.30
+    peaks: list[tuple[float, float]] = []
+    i = 0
+    n = len(active)
+    while i < n:
+        if active[i]:
+            j = i
+            while j < n and active[j]:
+                j += 1
+            width = j - i
+            if 1 <= width <= 4:
+                w_seg = np.maximum(prof[i:j], 0.05) * (0.2 + c_prof[i:j] / 255.0)
+                coords = np.arange(i, j, dtype=np.float64) + offset
+                pos = float((coords * w_seg).sum() / max(1e-6, float(w_seg.sum())))
+                strength = float(np.max(prof[i:j])) * (0.5 + 0.5 * float(np.max(c_prof[i:j])) / 255.0)
+                peaks.append((pos, strength))
+            elif 5 <= width <= 16:
+                seg = c_prof[i:j]
+                p_seg = prof[i:j]
+                local_max_found = False
+                for k in range(len(seg)):
+                    left_ok = (k == 0) or (seg[k] >= seg[k - 1])
+                    right_ok = (k == len(seg) - 1) or (seg[k] >= seg[k + 1])
+                    strict_ok = (k == 0 or seg[k] > seg[k - 1]) or (k == len(seg) - 1 or seg[k] > seg[k + 1])
+                    if left_ok and right_ok and strict_ok and seg[k] >= 28.0:
+                        lo_k = max(0, k - 1)
+                        hi_k = min(len(seg), k + 2)
+                        w_loc = np.maximum(seg[lo_k:hi_k], 1.0)
+                        c_loc = np.arange(i + lo_k, i + hi_k, dtype=np.float64) + offset
+                        pk = float((c_loc * w_loc).sum() / float(w_loc.sum()))
+                        st = float(np.max(p_seg[lo_k:hi_k])) * (0.5 + 0.5 * float(seg[k]) / 255.0)
+                        if not peaks or abs(pk - peaks[-1][0]) >= 2.0:
+                            peaks.append((pk, st))
+                            local_max_found = True
+                if not local_max_found and width <= 12:
+                    w_seg = np.maximum(c_prof[i:j], 1.0)
+                    coords = np.arange(i, j, dtype=np.float64) + offset
+                    pos = float((coords * w_seg).sum() / float(w_seg.sum()))
+                    strength = float(np.max(p_seg)) * (0.5 + 0.5 * float(np.max(seg)) / 255.0)
+                    peaks.append((pos, strength))
+            i = j
+        else:
+            i += 1
+    return peaks
+
+
+def _detect_spine_ticks_bidirectional(
+    contrast: np.ndarray,
     chroma: np.ndarray,
     plot_box: PlotBox,
     axis: str,
-) -> list[float]:
+) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
     """
-    Detect tick mark pixel coordinates along the bottom spine (axis='x')
-    or left spine (axis='y'), checking outward ticks first, then inward ticks.
+    Detect tick mark (position_px, strength) pairs on BOTH outward and inward sides of the spine.
+    Returns (outward_peaks, inward_peaks).
     """
-    h, w = darkness.shape
-    neutral_dark = (darkness >= 50.0) & (chroma <= 40.0)
-
-    def extract_peaks(profile: np.ndarray, offset: int) -> list[float]:
-        # Tick marks are narrow (1-4px wide) peaks
-        active = profile >= 0.5
-        peaks: list[float] = []
-        i = 0
-        n = len(active)
-        while i < n:
-            if active[i]:
-                j = i
-                while j < n and active[j]:
-                    j += 1
-                width = j - i
-                if 1 <= width <= 6:
-                    # Darkness-weighted subpixel peak
-                    w_seg = profile[i:j]
-                    coords = np.arange(i, j, dtype=np.float64) + offset
-                    peaks.append(float((coords * w_seg).sum() / max(1e-6, float(w_seg.sum()))))
-                i = j
-            else:
-                i += 1
-        return peaks
+    h, w = contrast.shape
+    neutral_dark = (contrast >= 32.0) & (chroma <= 45.0)
 
     if axis == "x":
         x0 = max(0, int(math.floor(plot_box.x_left)) - 3)
         x1 = min(w, int(math.ceil(plot_box.x_right)) + 4)
         yb = int(round(plot_box.y_bottom))
-        # Outward ticks: rows [yb + 2 .. yb + 6]
-        out_y0 = min(h - 1, yb + 2)
-        out_y1 = min(h, yb + 6)
-        if out_y1 > out_y0:
-            prof = neutral_dark[out_y0:out_y1, x0:x1].mean(axis=0)
-            peaks = extract_peaks(prof, x0)
-            if len(peaks) >= 2:
-                return peaks
-        # Inward ticks: rows [yb - 6 .. yb - 2]
-        in_y0 = max(0, yb - 6)
-        in_y1 = max(0, yb - 2)
-        if in_y1 > in_y0:
-            prof = neutral_dark[in_y0:in_y1, x0:x1].mean(axis=0)
-            return extract_peaks(prof, x0)
-        return []
+        # Outward ticks: rows [yb + 1 .. yb + 7]
+        out_y0 = min(h, yb + 1)
+        out_y1 = min(h, yb + 7)
+        out_peaks = (
+            _extract_tick_peaks_from_strip(
+                neutral_dark[out_y0:out_y1, x0:x1],
+                contrast[out_y0:out_y1, x0:x1],
+                x0,
+                horizontal_axis=True,
+            )
+            if out_y1 > out_y0
+            else []
+        )
+        # Inward ticks: rows [yb - 7 .. yb - 1]
+        in_y0 = max(0, yb - 7)
+        in_y1 = max(0, yb - 1)
+        in_peaks = (
+            _extract_tick_peaks_from_strip(
+                neutral_dark[in_y0:in_y1, x0:x1],
+                contrast[in_y0:in_y1, x0:x1],
+                x0,
+                horizontal_axis=True,
+            )
+            if in_y1 > in_y0
+            else []
+        )
+        return out_peaks, in_peaks
     else:
         y0 = max(0, int(math.floor(plot_box.y_top)) - 3)
         y1 = min(h, int(math.ceil(plot_box.y_bottom)) + 4)
         xl = int(round(plot_box.x_left))
-        # Outward ticks: cols [xl - 6 .. xl - 2]
-        out_x0 = max(0, xl - 6)
-        out_x1 = max(0, xl - 2)
-        if out_x1 > out_x0:
-            prof = neutral_dark[y0:y1, out_x0:out_x1].mean(axis=1)
-            peaks = extract_peaks(prof, y0)
-            if len(peaks) >= 2:
-                return peaks
-        # Inward ticks: cols [xl + 2 .. xl + 6]
-        in_x0 = min(w - 1, xl + 2)
-        in_x1 = min(w, xl + 6)
-        if in_x1 > in_x0:
-            prof = neutral_dark[y0:y1, in_x0:in_x1].mean(axis=1)
-            return extract_peaks(prof, y0)
-        return []
+        # Outward ticks: cols [xl - 7 .. xl - 1]
+        out_x0 = max(0, xl - 7)
+        out_x1 = max(0, xl - 1)
+        out_peaks = (
+            _extract_tick_peaks_from_strip(
+                neutral_dark[y0:y1, out_x0:out_x1],
+                contrast[y0:y1, out_x0:out_x1],
+                y0,
+                horizontal_axis=False,
+            )
+            if out_x1 > out_x0
+            else []
+        )
+        # Inward ticks: cols [xl + 1 .. xl + 7]
+        in_x0 = min(w, xl + 1)
+        in_x1 = min(w, xl + 7)
+        in_peaks = (
+            _extract_tick_peaks_from_strip(
+                neutral_dark[y0:y1, in_x0:in_x1],
+                contrast[y0:y1, in_x0:in_x1],
+                y0,
+                horizontal_axis=False,
+            )
+            if in_x1 > in_x0
+            else []
+        )
+        return out_peaks, in_peaks
 
 
 def _fit_ticks_to_peaks(
     tick_vals: list[float],
-    peaks: list[float],
+    peaks: list[tuple[float, float]],
     p_low: float,
     p_high: float,
     mode: str,
     descending_px: bool,
     is_categorical: bool = False,
-) -> tuple[float, float, int, float] | None:
+) -> tuple[float, float, int, float, float] | None:
     """
-    Match expected tick values to detected tick-mark pixel positions using RANSAC-style pair hypothesis.
-    Returns (slope, intercept, n_matched, rms_residual_px) for u = slope * px + intercept, or None.
+    Match expected tick values to detected (position_px, strength) peaks using RANSAC-style pair hypothesis.
+    Prefers higher match count, stronger (longer) major ticks over shorter minor ticks, and lower RMS.
+    Returns (slope, intercept, n_matched, rms_residual_px, mean_strength) for u = slope * px + intercept, or None.
     """
-    min_req = 2 if is_categorical else 3
+    min_req = 2 if (is_categorical or mode == "linear") else 3
     if len(tick_vals) < min_req or len(peaks) < min_req:
         return None
 
@@ -732,22 +993,19 @@ def _fit_ticks_to_peaks(
         return None
 
     box_span = abs(p_high - p_low)
-    peaks_arr = np.array(sorted(peaks), dtype=np.float64)
-
-    # Filter peaks within plot box (small 3px tolerance)
     lo_b = min(p_low, p_high) - 3.0
     hi_b = max(p_low, p_high) + 3.0
-    peaks_arr = peaks_arr[(peaks_arr >= lo_b) & (peaks_arr <= hi_b)]
-    if len(peaks_arr) < min_req:
+    filtered = sorted((p for p in peaks if lo_b <= p[0] <= hi_b), key=lambda t: t[0])
+    if len(filtered) < min_req:
         return None
 
-    # Candidate pairs: match u_vals[0] to a peak near start, and u_vals[-1] to a peak near end
-    best: tuple[int, float, float, float] | None = None  # (matched, -rms, slope, intercept)
+    peaks_arr = np.array([p[0] for p in filtered], dtype=np.float64)
+    strengths_arr = np.array([p[1] for p in filtered], dtype=np.float64)
+
+    best: tuple[int, float, float, float, float, float] | None = None
     min_span_frac = 0.38 if is_categorical else 0.55
     max_margin_frac = 0.32 if is_categorical else 0.25
 
-    # For X axis (ascending px): u_vals[0] near p_low (left), u_vals[-1] near p_high (right)
-    # For Y axis (descending px): u_vals[0] near p_high (bottom), u_vals[-1] near p_low (top)
     for p0 in peaks_arr:
         for p1 in peaks_arr:
             if not descending_px:
@@ -761,57 +1019,62 @@ def _fit_ticks_to_peaks(
                 if p0 < p_high - max_margin_frac * box_span or p1 > p_low + max_margin_frac * box_span:
                     continue
 
-            # Hypothesized mapping: px(u) = p0 + (p1 - p0) * (u - u0) / u_span
             pred_px = p0 + (p1 - p0) * (u_vals - u_vals[0]) / u_span
-            # Find nearest detected peak for each predicted tick
             dists = np.min(np.abs(peaks_arr[:, None] - pred_px[None, :]), axis=0)
-            matched_mask = dists <= 2.2
+            matched_mask = dists <= 2.4
             n_match = int(matched_mask.sum())
             if n_match < max(min_req, int(math.ceil(0.8 * n))):
                 continue
 
-            # Refine linear fit using matched peaks
             matched_u = u_vals[matched_mask]
-            matched_px = np.array(
-                [peaks_arr[int(np.argmin(np.abs(peaks_arr - pp)))] for pp in pred_px[matched_mask]],
-                dtype=np.float64,
-            )
-            # Fit u = slope * px + intercept
+            matched_idx = [int(np.argmin(np.abs(peaks_arr - pp))) for pp in pred_px[matched_mask]]
+            matched_px = peaks_arr[matched_idx]
+            mean_strength = float(np.mean(strengths_arr[matched_idx]))
+
             A = np.vstack([matched_px, np.ones_like(matched_px)]).T
             slope, intercept = np.linalg.lstsq(A, matched_u, rcond=None)[0]
             if abs(slope) < 1e-15:
                 continue
             refit_px = (matched_u - intercept) / slope
             rms = float(np.sqrt(np.mean((refit_px - matched_px) ** 2)))
-            if rms > 1.5:
+            if rms > 1.6:
                 continue
 
-            cand = (n_match, -rms, float(slope), float(intercept))
-            if best is None or cand[:2] > best[:2]:
+            if n == 2 and not is_categorical:
+                if min(matched_px) < lo_b + 1.0 or max(matched_px) > hi_b - 1.0:
+                    continue
+
+            # Rank by: match count first, then major-tick strength (bin by 0.08 to beat minor-tick combs), then lowest RMS
+            strength_tier = round(mean_strength / 0.08) * 0.08
+            cand = (n_match, strength_tier, -rms, float(slope), float(intercept), mean_strength)
+            if best is None or cand[:3] > best[:3]:
                 best = cand
 
     if best is None:
         return None
-    n_match, neg_rms, slope, intercept = best
-    return slope, intercept, n_match, -neg_rms
+    n_match, _, neg_rms, slope, intercept, mean_strength = best
+    return slope, intercept, n_match, -neg_rms, mean_strength
 
 
 def _calibrate_single_axis(
     axis_spec: AxisSpec,
     p_start: float,
     p_end: float,
-    peaks: list[float],
+    out_peaks: list[tuple[float, float]],
+    in_peaks: list[tuple[float, float]],
     descending_px: bool,
-) -> AxisCalibration:
+) -> tuple[AxisCalibration, list[float]]:
     """
-    Calibrate one axis (X: p_start=x_left, p_end=x_right, descending_px=False;
-                        Y: p_start=y_bottom, p_end=y_top, descending_px=True).
+    Calibrate one axis, evaluating BOTH outward and inward tick strips and picking the best fit.
+    Returns (AxisCalibration, chosen_peak_positions).
     """
     mode = axis_spec.mode
     if axis_spec.limits is None:
         v_min, v_max = (0.0, 1.0)
     else:
         v_min, v_max = axis_spec.limits
+
+    chosen_peaks = [p[0] for p in (out_peaks if len(out_peaks) >= len(in_peaks) else in_peaks)]
 
     # Case 0: explicit pixel_ticks provided in meta.json
     if len(axis_spec.pixel_ticks) >= 2:
@@ -831,42 +1094,70 @@ def _calibrate_single_axis(
         )
         cal.box_min = float(cal.px_to_val(p_start))
         cal.box_max = float(cal.px_to_val(p_end))
-        return cal
+        return cal, chosen_peaks
 
-    # Case 1: height_ratio mode ALWAYS maps directly against the plot box edges
     denom = p_end - p_start
     if abs(denom) < 1e-6:
         denom = -1.0 if descending_px else 1.0
 
+    # Case 1: height_ratio mode ALWAYS maps directly against the plot box edges
     if mode == "height_ratio":
         slope = (v_max - v_min) / denom
         intercept = v_min - slope * p_start
-        return AxisCalibration(
-            mode="height_ratio",
-            slope=float(slope),
-            intercept=float(intercept),
-            box_min=float(v_min),
-            box_max=float(v_max),
-            method="box_height_ratio",
+        return (
+            AxisCalibration(
+                mode="height_ratio",
+                slope=float(slope),
+                intercept=float(intercept),
+                box_min=float(v_min),
+                box_max=float(v_max),
+                method="box_height_ratio",
+            ),
+            chosen_peaks,
         )
 
-    # Case 2: if explicit_limits is False (meta.json only gave ticks), try tick-mark detection first!
-    # This accurately captures matplotlib's default 5% axis padding and categorical bar inset margins.
-    min_ticks_for_fit = 2 if axis_spec.is_categorical else 3
+    # Case 2: if explicit_limits is False (meta.json only gave ticks), try bidirectional tick-mark regression!
+    min_ticks_for_fit = 2 if (axis_spec.is_categorical or mode == "linear") else 3
     if not axis_spec.explicit_limits and len(axis_spec.ticks) >= min_ticks_for_fit:
         p_low = min(p_start, p_end)
         p_high = max(p_start, p_end)
-        fit = _fit_ticks_to_peaks(
+
+        fit_out = _fit_ticks_to_peaks(
             axis_spec.ticks,
-            peaks,
+            out_peaks,
             p_low=p_low,
             p_high=p_high,
             mode=mode,
             descending_px=descending_px,
             is_categorical=axis_spec.is_categorical,
         )
-        if fit is not None:
-            slope, intercept, n_match, rms = fit
+        fit_in = _fit_ticks_to_peaks(
+            axis_spec.ticks,
+            in_peaks,
+            p_low=p_low,
+            p_high=p_high,
+            mode=mode,
+            descending_px=descending_px,
+            is_categorical=axis_spec.is_categorical,
+        )
+
+        best_fit: tuple[float, float, int, float, float] | None = None
+        best_side = ""
+        if fit_out is not None and fit_in is not None:
+            # Prefer higher match count, stronger major-tick strength, then lower RMS residual
+            key_out = (fit_out[2], round(fit_out[4] / 0.08), -fit_out[3])
+            key_in = (fit_in[2], round(fit_in[4] / 0.08), -fit_in[3])
+            if key_in > key_out:
+                best_fit, best_side, chosen_peaks = fit_in, "inward", [p[0] for p in in_peaks]
+            else:
+                best_fit, best_side, chosen_peaks = fit_out, "outward", [p[0] for p in out_peaks]
+        elif fit_out is not None:
+            best_fit, best_side, chosen_peaks = fit_out, "outward", [p[0] for p in out_peaks]
+        elif fit_in is not None:
+            best_fit, best_side, chosen_peaks = fit_in, "inward", [p[0] for p in in_peaks]
+
+        if best_fit is not None:
+            slope, intercept, n_match, rms, _ = best_fit
             cal = AxisCalibration(
                 mode=mode,
                 slope=slope,
@@ -876,14 +1167,14 @@ def _calibrate_single_axis(
                 method="spine_tick_regression",
                 matched_ticks=n_match,
                 tick_residual_px=rms,
+                tick_side=best_side,
             )
             cal.box_min = float(cal.px_to_val(p_start))
             cal.box_max = float(cal.px_to_val(p_end))
-            return cal
+            return cal, chosen_peaks
 
     # Case 3: explicit limits (or fallback when tick detection isn't conclusive) -> map directly to plot box edges
     if axis_spec.is_categorical and not axis_spec.explicit_limits and len(axis_spec.ticks) >= 2:
-        # Standard categorical bar-chart padding: half-category margin on both sides
         v_min = float(axis_spec.ticks[0]) - 0.5
         v_max = float(axis_spec.ticks[-1]) + 0.5
 
@@ -896,17 +1187,20 @@ def _calibrate_single_axis(
 
     slope = (u_max - u_min) / denom
     intercept = u_min - slope * p_start
-    return AxisCalibration(
-        mode=mode,
-        slope=float(slope),
-        intercept=float(intercept),
-        box_min=float(v_min),
-        box_max=float(v_max),
-        method=(
-            "box_explicit_limits"
-            if axis_spec.explicit_limits
-            else ("categorical_half_pad" if axis_spec.is_categorical else "box_tick_bounds")
+    return (
+        AxisCalibration(
+            mode=mode,
+            slope=float(slope),
+            intercept=float(intercept),
+            box_min=float(v_min),
+            box_max=float(v_max),
+            method=(
+                "box_explicit_limits"
+                if axis_spec.explicit_limits
+                else ("categorical_half_pad" if axis_spec.is_categorical else "box_tick_bounds")
+            ),
         ),
+        chosen_peaks,
     )
 
 
@@ -915,31 +1209,38 @@ def calibrate_plot(
     meta: PlotMeta,
     plot_box_override: tuple[float, float, float, float] | None = None,
 ) -> CalibrationResult:
-    """Run full plot-box detection, legend masking, and X/Y axis calibration."""
+    """Run full plot-box detection, legend masking, and bidirectional X/Y axis calibration."""
     hint = plot_box_override if plot_box_override is not None else meta.plot_box_hint
     plot_box = detect_plot_box(rgb, hint=hint)
-    bg_rgb = _estimate_background_rgb(rgb)
+    bg_rgb = _estimate_plot_interior_bg_rgb(rgb, plot_box)
+
+    warnings: list[str] = []
+    if plot_box.method == "default_margin_fallback":
+        warnings.append(
+            "Plot-box detector fell back to default_margin_fallback; consider passing --plot-box x_left,x_right,y_top,y_bottom."
+        )
 
     gray = _rgb_to_gray(rgb)
-    bg_lum = float(np.percentile(gray, 95))
-    darkness = np.maximum(0.0, bg_lum - gray)
+    _, contrast, _ = _compute_bg_lum_and_contrast(gray)
     chroma = rgb.astype(np.float32).max(axis=2) - rgb.astype(np.float32).min(axis=2)
 
-    x_peaks = _detect_spine_ticks(darkness, chroma, plot_box, axis="x")
-    y_peaks = _detect_spine_ticks(darkness, chroma, plot_box, axis="y")
+    x_out_peaks, x_in_peaks = _detect_spine_ticks_bidirectional(contrast, chroma, plot_box, axis="x")
+    y_out_peaks, y_in_peaks = _detect_spine_ticks_bidirectional(contrast, chroma, plot_box, axis="y")
 
-    x_cal = _calibrate_single_axis(
+    x_cal, x_peaks = _calibrate_single_axis(
         meta.x_axis,
         p_start=plot_box.x_left,
         p_end=plot_box.x_right,
-        peaks=x_peaks,
+        out_peaks=x_out_peaks,
+        in_peaks=x_in_peaks,
         descending_px=False,
     )
-    y_cal = _calibrate_single_axis(
+    y_cal, y_peaks = _calibrate_single_axis(
         meta.y_axis,
         p_start=plot_box.y_bottom,
         p_end=plot_box.y_top,
-        peaks=y_peaks,
+        out_peaks=y_out_peaks,
+        in_peaks=y_in_peaks,
         descending_px=True,
     )
 
@@ -953,4 +1254,7 @@ def calibrate_plot(
         y_cal=y_cal,
         legend_boxes=legend_boxes,
         bg_rgb=bg_rgb,
+        x_peaks=x_peaks,
+        y_peaks=y_peaks,
+        warnings=warnings,
     )

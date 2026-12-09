@@ -124,7 +124,7 @@ def _eval_bar_series(
 
 
 def _ensure_cases_generated() -> list[Path]:
-    if not CASES_DIR.exists() or len(list(CASES_DIR.glob("*/ground_truth.json"))) < 9:
+    if not CASES_DIR.exists() or len(list(CASES_DIR.glob("*/ground_truth.json"))) < 14:
         from synth_bench import generate_all
 
         generate_all(CASES_DIR)
@@ -154,9 +154,12 @@ def test_benchmark_case(case_dir: Path) -> None:
         str(out_case),
         "--debug-dir",
         str(debug_case),
+        "--diagnose",
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"digitize.py failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    assert "=== S05 DIGITIZE DIAGNOSTICS ===" in proc.stderr
+    assert "ASCII Preview" in proc.stderr
 
     # 1. Verify required output artifacts exist
     csv_path = out_case / "data.csv"
@@ -166,6 +169,15 @@ def test_benchmark_case(case_dir: Path) -> None:
     assert svg_path.exists()
     assert res_path.exists()
     assert (debug_case / "verify_overlay.png").exists()
+    assert (debug_case / "diagnostics.txt").exists()
+
+    res_json = json.loads(res_path.read_text(encoding="utf-8"))
+    for s_entry in res_json["series"]:
+        assert "span_coverage" in s_entry
+        assert "density_coverage" in s_entry
+    if case_dir.name == "08_black_and_dashed_lines":
+        for s_entry in res_json["series"]:
+            assert s_entry["pixel_rmse"] < 3.5, f"False elevated pixel_rmse on dashed curve: {s_entry}"
 
     # 2. Verify CSV header and extracted data against Ground Truth
     header, extracted = _load_csv_by_series(csv_path)
@@ -225,9 +237,21 @@ def test_meta_parser_schema_variations(tmp_path: Path) -> None:
     assert parse_color("#1f77b4")[0] == (31, 119, 180)
     assert parse_color("rgb(255, 128, 0)")[0] == (255, 128, 0)
     assert parse_color([0.0, 0.5, 1.0])[0] == (0, 128, 255)
+    assert parse_color([1.0, 0.0, 0.0])[0] == (255, 0, 0)
+    assert parse_color([0.0, 0.0, 1.0])[0] == (0, 0, 255)
+    assert parse_color([0, 0, 0])[0] == (0, 0, 0)
     assert parse_color("红色")[2] is True
+    assert parse_color("品红")[0][0] > 180
+    assert parse_color("草绿")[0][1] > 140
+    assert parse_color("湖蓝")[0][2] > 150
+    assert parse_color("亮黄")[0][0] > 200
     assert parse_numeric_token("10^-2") == pytest.approx(0.01)
     assert parse_numeric_token("10^{3}") == pytest.approx(1000.0)
+    assert parse_numeric_token("$10^{-2}$") == pytest.approx(0.01)
+    assert parse_numeric_token("10⁻¹") == pytest.approx(0.1)
+    assert parse_numeric_token("-10^3") == pytest.approx(-1000.0)
+    assert parse_numeric_token(r"2.5 \times 10^{3}") == pytest.approx(2500.0)
+    assert parse_numeric_token("−12.5") == pytest.approx(-12.5)
     assert parse_numeric_token("50%") == pytest.approx(50.0)
 
     meta_file = tmp_path / "weird_meta.json"
@@ -236,10 +260,12 @@ def test_meta_parser_schema_variations(tmp_path: Path) -> None:
             {
                 "caption": "Dict Series Test",
                 "x_label": "X",
-                "x_ticks": [0, 5, 10],
-                "y_label": "Normalized Height",
+                "x_ticks": [0, 5, 10, "weird_one"],
+                "y_label": "Normalized Height (%)",
                 "y_scale": "box_height_ratio",
                 "y_unit": "%",
+                "y_ticks": [0, 20, 40, 60, 80],
+                "mystery_field": 123,
                 "series": {
                     "Curve One": {"colour": [200, 30, 30], "kind": "curve"},
                     "Curve Two": "蓝色",
@@ -250,11 +276,34 @@ def test_meta_parser_schema_variations(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     m = load_meta(meta_file)
+    assert m.x_axis.is_categorical is False
+    assert m.x_axis.ticks == [0.0, 5.0, 10.0]
     assert m.y_axis.mode == "height_ratio"
-    assert m.y_axis.limits == (0.0, 100.0)
+    # Must NOT override explicit ticks [0..80] with (0, 100) just because '%' is in label!
+    assert m.y_axis.limits == (0.0, 80.0)
+    assert "mystery_field" in m.unparsed_keys
     assert len(m.series) == 2
     assert m.series[0].name == "Curve One"
     assert m.series[1].is_named_color is True
+
+    # Parallel dict series + nested style + auto omitted color
+    meta_file2 = tmp_path / "parallel_meta.json"
+    meta_file2.write_text(
+        json.dumps(
+            {
+                "meta": {
+                    "chart_type": "lollipop",
+                    "series": {"labels": ["S1", "S2"], "colors": ["auto", "dodgerblue"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    m2 = load_meta(meta_file2)
+    assert m2.chart_type == "bar"
+    assert m2.series[0].color_omitted is True
+    assert m2.series[1].color_omitted is False
+    assert m2.series[1].color_rgb == (30, 144, 255)
 
 
 def test_zero_cv2_dependency(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -267,8 +316,13 @@ def test_zero_cv2_dependency(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     digitize_mod = importlib.import_module("digitize")
     assert sys.modules.get("cv2") is None
 
-    # Verify both a multi-curve line case and a categorical bar case run cleanly without cv2
-    for case_name in ("01_linear_multi_crossing", "09_categorical_bar_chart"):
+    # Verify multi-curve, categorical bar, thin vertical sticks, and tinted darkgrid run cleanly without cv2
+    for case_name in (
+        "01_linear_multi_crossing",
+        "09_categorical_bar_chart",
+        "10_thin_vertical_sticks",
+        "13_tinted_grid_and_float_colors",
+    ):
         case_dir = CASES_DIR / case_name
         img_path = next(case_dir.glob("figure.*"))
         meta_path = case_dir / "meta.json"

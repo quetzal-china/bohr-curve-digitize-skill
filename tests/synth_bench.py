@@ -556,6 +556,250 @@ def gen_case_09_categorical_bar_chart(out_root: Path) -> Path:
     return _save_case(out_root / "09_categorical_bar_chart", fig, meta, gt, ext="png", dpi=150)
 
 
+def gen_case_10_thin_vertical_sticks(out_root: Path) -> Path:
+    """1-2px wide vertical stick/stem plot (竖棒图) with 12 XRD/spectrum sticks of varying heights."""
+    _configure_fonts()
+    fig, ax = plt.subplots(figsize=(7.2, 4.5))
+    xs = np.array([15.0, 21.5, 28.0, 33.5, 39.0, 44.5, 51.0, 57.5, 64.0, 71.0, 78.5, 86.0])
+    ys = np.array([18.0, 45.0, 92.0, 28.0, 64.0, 12.0, 81.0, 36.0, 55.0, 22.0, 73.0, 31.0])
+
+    ax.vlines(xs, 0.0, ys, colors="#c0392b", linewidth=0.9, label="XRD Peaks")
+    ax.set_xlim(10.0, 95.0)
+    ax.set_ylim(0.0, 100.0)
+    ax.set_xticks([10, 30, 50, 70, 90])
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
+    ax.set_xlabel("2-Theta (deg)")
+    ax.set_ylabel("Relative Intensity (%)")
+    ax.set_title("Thin Vertical Stick Spectrum (XRD)")
+    ax.grid(axis="y", linestyle="--", alpha=0.4, color="#cccccc")
+    ax.set_axisbelow(True)
+    ax.legend(loc="upper right", frameon=True)
+    fig.tight_layout()
+
+    meta = {
+        "标题": "Thin Vertical Stick Spectrum (XRD)",
+        "图表类型": "竖棒图",
+        "横轴名称": "2-Theta (deg)",
+        "横轴范围": [10, 95],
+        "横轴刻度": [10, 30, 50, 70, 90],
+        "纵轴名称": "Relative Intensity (%)",
+        "纵轴范围": [0, 100],
+        "纵轴刻度": [0, 20, 40, 60, 80, 100],
+        "竖棒": [
+            {"名称": "XRD Peaks", "颜色": "#c0392b", "类型": "竖棒"},
+        ],
+    }
+    gt = {
+        "case": "10_thin_vertical_sticks",
+        "chart_type": "bar",
+        "y_mode": "linear",
+        "series": {
+            "XRD Peaks": {"x": xs.tolist(), "y": ys.tolist()},
+        },
+    }
+    return _save_case(out_root / "10_thin_vertical_sticks", fig, meta, gt, ext="png", dpi=150)
+
+
+def gen_case_11_inward_ticks_and_log_minor(out_root: Path) -> Path:
+    """Origin/MATLAB style inward ticks + semi-log Y axis with dense minor ticks + Unicode/LaTeX ticks in meta.json."""
+    from matplotlib.ticker import LogLocator
+
+    _configure_fonts()
+    fig, ax = plt.subplots(figsize=(7.0, 4.6))
+    x = np.linspace(0.0, 50.0, 220)
+    y1 = 0.04 * np.exp(0.13 * x)
+    y2 = 60.0 * np.exp(-0.11 * x) + 0.05
+
+    ax.semilogy(x, y1, color="#1b9e77", lw=2.2, label="Forward")
+    ax.semilogy(x, y2, color="#d95f02", lw=2.2, label="Reverse")
+
+    # Deliberately add slight padding around major ticks so inward tick regression MUST work!
+    ax.set_xlim(-4.0, 54.0)
+    ax.set_ylim(5e-3, 2.2e2)
+    ax.set_xticks([0, 10, 20, 30, 40, 50])
+    ax.set_yticks([1e-2, 1e-1, 1e0, 1e1, 1e2])
+    ax.yaxis.set_minor_locator(LogLocator(base=10.0, subs=np.arange(2, 10) * 0.1, numticks=40))
+    ax.tick_params(which="major", direction="in", length=6, width=1.1, top=True, right=True)
+    ax.tick_params(which="minor", direction="in", length=3, width=0.8, top=True, right=True)
+    ax.set_xlabel("Time (s)")
+    ax.set_ylabel("Conductivity (S/m)")
+    ax.set_title("Inward Ticks & Semi-Log Minor Ticks")
+    ax.legend(loc="lower center", frameon=True)
+    fig.tight_layout()
+
+    # Omit explicit limits; supply LaTeX + Unicode superscript/minus ticks!
+    meta = {
+        "title": "Inward Ticks & Semi-Log Minor Ticks",
+        "chart_type": "line",
+        "x_axis": {
+            "label": "Time (s)",
+            "type": "linear",
+            "ticks": ["0", "10", "20", "30", "40", "50"],
+        },
+        "y_axis": {
+            "label": "Conductivity (S/m)",
+            "type": "log10",
+            "ticks": ["$10^{-2}$", "10⁻¹", "10⁰", "10¹", "$10^{2}$"],
+        },
+        "series": [
+            {"name": "Forward", "color": "#1b9e77", "type": "line"},
+            {"name": "Reverse", "color": "#d95f02", "type": "line"},
+        ],
+    }
+    gt = {
+        "case": "11_inward_ticks_and_log_minor",
+        "chart_type": "line",
+        "y_mode": "log10",
+        "series": {
+            "Forward": {"x": x.tolist(), "y": y1.tolist()},
+            "Reverse": {"x": x.tolist(), "y": y2.tolist()},
+        },
+    }
+    return _save_case(out_root / "11_inward_ticks_and_log_minor", fig, meta, gt, ext="png", dpi=150)
+
+
+def gen_case_12_thin_yellow_1px_and_sharp_peak(out_root: Path) -> Path:
+    """1px anti-aliased yellow + cyan curves with a sharp narrow spectroscopic peak."""
+    _configure_fonts()
+    fig, ax = plt.subplots(figsize=(7.2, 4.6))
+    x = np.linspace(0.0, 100.0, 400)
+    # Sharp narrow spectroscopic peak + gentle baseline
+    y_yellow = 14.0 + 72.0 * np.exp(-((x - 42.0) / 2.2) ** 2) + 28.0 * np.exp(-((x - 75.0) / 4.0) ** 2)
+    y_cyan = 22.0 + 55.0 * np.exp(-((x - 60.0) / 3.0) ** 2) + 0.15 * x
+
+    ax.plot(x, y_yellow, color="#e6b800", lw=0.75, label="Yellow Peak")
+    ax.plot(x, y_cyan, color="#00bcd4", lw=0.75, label="Cyan Peak")
+
+    ax.set_xlim(0.0, 100.0)
+    ax.set_ylim(0.0, 100.0)
+    ax.set_xticks([0, 20, 40, 60, 80, 100])
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
+    ax.set_xlabel("Raman Shift (cm-1)")
+    ax.set_ylabel("Counts")
+    ax.set_title("1px Yellow & Cyan Sharp Spectroscopic Peaks")
+    ax.grid(True, linestyle=":", alpha=0.45, color="#c8c8c8")
+    ax.legend(loc="upper left", frameon=True)
+    fig.tight_layout()
+
+    meta = {
+        "title": "1px Yellow & Cyan Sharp Spectroscopic Peaks",
+        "chart_type": "line",
+        "x_axis": {"label": "Raman Shift (cm-1)", "limits": [0, 100], "ticks": [0, 20, 40, 60, 80, 100]},
+        "y_axis": {"label": "Counts", "limits": [0, 100], "ticks": [0, 20, 40, 60, 80, 100]},
+        "series": [
+            {"name": "Yellow Peak", "color": "#e6b800", "type": "line"},
+            {"name": "Cyan Peak", "color": "#00bcd4", "type": "line"},
+        ],
+    }
+    gt = {
+        "case": "12_thin_yellow_1px_and_sharp_peak",
+        "chart_type": "line",
+        "y_mode": "linear",
+        "series": {
+            "Yellow Peak": {"x": x.tolist(), "y": y_yellow.tolist()},
+            "Cyan Peak": {"x": x.tolist(), "y": y_cyan.tolist()},
+        },
+    }
+    return _save_case(out_root / "12_thin_yellow_1px_and_sharp_peak", fig, meta, gt, ext="png", dpi=150)
+
+
+def gen_case_13_tinted_grid_and_float_colors(out_root: Path) -> Path:
+    """Seaborn darkgrid-style tinted panel (#eaeaf2) with white gridlines, [0..1] float RGB colors, and quoted series names."""
+    _configure_fonts()
+    fig, ax = plt.subplots(figsize=(7.0, 4.6))
+    ax.set_facecolor("#eaeaf2")
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+
+    x = np.linspace(0.0, 20.0, 200)
+    y1 = 10.0 + 3.2 * x + 6.0 * np.sin(0.5 * x)
+    y2 = 75.0 - 2.4 * x + 5.0 * np.cos(0.6 * x)
+
+    ax.plot(x, y1, color=(1.0, 0.0, 0.0), lw=2.3, label='Sample "A"')
+    ax.plot(x, y2, color=(0.0, 0.0, 1.0), lw=2.3, label='Sample "B"')
+
+    ax.set_xlim(0.0, 20.0)
+    ax.set_ylim(0.0, 100.0)
+    ax.set_xticks([0, 5, 10, 15, 20])
+    ax.set_yticks([0, 25, 50, 75, 100])
+    ax.tick_params(length=0)
+    ax.grid(True, color="white", lw=1.4)
+    ax.set_axisbelow(True)
+    ax.set_xlabel("Cycle")
+    ax.set_ylabel("Retention (%)")
+    ax.set_title("Tinted Darkgrid Panel & Float RGB")
+    ax.legend(loc="lower center", frameon=True, facecolor="white", edgecolor="#cccccc")
+    fig.tight_layout()
+
+    # Wrapped root + list axes + float [0..1] RGB + double-quoted series names!
+    meta = {
+        "chart": {
+            "title": "Tinted Darkgrid Panel & Float RGB",
+            "chart_type": "line",
+            "axes": [
+                {"axis": "x", "label": "Cycle", "limits": [0, 20], "ticks": [0, 5, 10, 15, 20]},
+                {"axis": "y", "label": "Retention", "unit": "%", "limits": [0, 100], "ticks": [0, 25, 50, 75, 100]},
+            ],
+            "datasets": [
+                {"name": 'Sample "A"', "color": [1.0, 0.0, 0.0], "type": "line"},
+                {"name": 'Sample "B"', "color": [0.0, 0.0, 1.0], "type": "line"},
+            ],
+        }
+    }
+    gt = {
+        "case": "13_tinted_grid_and_float_colors",
+        "chart_type": "line",
+        "y_mode": "linear",
+        "series": {
+            'Sample "A"': {"x": x.tolist(), "y": y1.tolist()},
+            'Sample "B"': {"x": x.tolist(), "y": y2.tolist()},
+        },
+    }
+    return _save_case(out_root / "13_tinted_grid_and_float_colors", fig, meta, gt, ext="png", dpi=150)
+
+
+def gen_case_14_hollow_bars_and_value_labels(out_root: Path) -> Path:
+    """Outlined/hollow bars + numeric value labels inside grid cells (verifying legend masker ignores value-labeled grid cells)."""
+    _configure_fonts()
+    fig, ax = plt.subplots(figsize=(7.0, 4.6))
+    xs = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+    ys = np.array([28.5, 52.0, 74.5, 41.0, 66.0])
+
+    ax.bar(xs, ys, width=0.52, facecolor="none", edgecolor="#1f77b4", linewidth=2.2, label="Hollow Bars")
+    for xv, yv in zip(xs, ys):
+        ax.text(xv, yv + 2.5, f"{yv:.1f}", ha="center", va="bottom", fontsize=9.5, color="#222222")
+
+    ax.set_xlim(0.2, 5.8)
+    ax.set_ylim(0.0, 100.0)
+    ax.set_xticks([1, 2, 3, 4, 5])
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
+    ax.set_xlabel("Group")
+    ax.set_ylabel("Score")
+    ax.set_title("Hollow Outlined Bars with Value Labels")
+    ax.grid(True, color="#cccccc", lw=0.8)
+    ax.set_axisbelow(True)
+    fig.tight_layout()
+
+    meta = {
+        "title": "Hollow Outlined Bars with Value Labels",
+        "chart_type": "bar",
+        "x_axis": {"label": "Group", "limits": [0.2, 5.8], "ticks": [1, 2, 3, 4, 5]},
+        "y_axis": {"label": "Score", "limits": [0, 100], "ticks": [0, 20, 40, 60, 80, 100]},
+        "series": [
+            {"name": "Hollow Bars", "color": "#1f77b4", "type": "bar"},
+        ],
+    }
+    gt = {
+        "case": "14_hollow_bars_and_value_labels",
+        "chart_type": "bar",
+        "y_mode": "linear",
+        "series": {
+            "Hollow Bars": {"x": xs.tolist(), "y": ys.tolist()},
+        },
+    }
+    return _save_case(out_root / "14_hollow_bars_and_value_labels", fig, meta, gt, ext="png", dpi=150)
+
+
 def generate_all(out_root: Path) -> list[Path]:
     generators = [
         gen_case_01_linear_multi_crossing,
@@ -567,6 +811,11 @@ def generate_all(out_root: Path) -> list[Path]:
         gen_case_07_chinese_height_ratio_percent,
         gen_case_08_black_and_dashed_lines,
         gen_case_09_categorical_bar_chart,
+        gen_case_10_thin_vertical_sticks,
+        gen_case_11_inward_ticks_and_log_minor,
+        gen_case_12_thin_yellow_1px_and_sharp_peak,
+        gen_case_13_tinted_grid_and_float_colors,
+        gen_case_14_hollow_bars_and_value_labels,
     ]
     paths = []
     for gen in generators:

@@ -133,6 +133,32 @@ def _choose_legend_position(
     return min(candidates, key=lambda c: overlap_count(c[0], c[1]))
 
 
+def _esc_attr(text: str) -> str:
+    """Escape XML attribute value including double and single quotes."""
+    return escape(text, {'"': "&quot;", "'": "&apos;"})
+
+
+def _dash_attr_for_linestyle(linestyle: str) -> str:
+    ls = linestyle.lower()
+    if "dashdot" in ls or "-." in ls:
+        return ' stroke-dasharray="8,3,2,3"'
+    if "dash" in ls or "--" in ls:
+        return ' stroke-dasharray="8,5"'
+    if "dot" in ls or ":" in ls:
+        return ' stroke-dasharray="2,4"'
+    return ""
+
+
+def _axis_label_with_unit(axis_spec: AxisSpec) -> str:
+    lbl = axis_spec.name.strip()
+    unit = axis_spec.unit.strip()
+    if not lbl:
+        return f"({unit})" if unit else ""
+    if unit and unit not in lbl:
+        return f"{lbl} ({unit})"
+    return lbl
+
+
 def _safe_id(text: str, idx: int) -> str:
     clean = "".join(ch if (ch.isalnum() or ch in "-_") else "-" for ch in text).strip("-")
     return f"series-{idx + 1}-{clean[:32]}" if clean else f"series-{idx + 1}"
@@ -151,7 +177,7 @@ def render_editable_svg(
     # Choose crisp SVG canvas size preserving original plot aspect ratio
     if img_shape is not None and img_shape[0] > 0 and img_shape[1] > 0:
         aspect = float(img_shape[1]) / float(img_shape[0])
-        aspect = max(1.0, min(2.2, aspect))
+        aspect = max(0.5, min(2.2, aspect))
     else:
         aspect = 1.5
 
@@ -228,9 +254,9 @@ def render_editable_svg(
         gid = _safe_id(s.spec.name, idx)
         # Use meta hex if explicitly provided, or refined observed hex if generic named color was used
         color_hex = rgb_to_hex(s.refined_rgb) if s.spec.is_named_color else s.spec.color_hex
-        name_esc = escape(s.spec.name)
+        name_attr = _esc_attr(s.spec.name)
         lines.append(
-            f'    <g id="{gid}" data-series="{name_esc}" data-type="{s.spec.chart_type}">'
+            f'    <g id="{gid}" data-series="{name_attr}" data-type="{s.spec.chart_type}">'
         )
         if s.spec.chart_type == "bar":
             y_base_svg = map_y_val(s.baseline_y_val)
@@ -242,7 +268,8 @@ def render_editable_svg(
                 cx = map_x_val(xv)
                 cy = map_y_val(yv)
                 bw_px = s.bar_widths_px[i] if i < len(s.bar_widths_px) else 20.0
-                bw_svg = max(3.0, bw_px * scale_x)
+                min_w = 1.6 if bw_px <= 4.0 else 3.0
+                bw_svg = max(min_w, bw_px * scale_x)
                 rx = cx - 0.5 * bw_svg
                 ry = min(cy, y_base_svg)
                 rh = max(0.5, abs(y_base_svg - cy))
@@ -261,14 +288,12 @@ def render_editable_svg(
                     coords.append((sx, sy))
             if coords:
                 d_parts = [f"M {coords[0][0]:.2f},{coords[0][1]:.2f}"]
-                d_parts.extend(f"L {cx:.2f},{cy:.2f}" for cx, cy in coords[1:])
+                if len(coords) == 1:
+                    d_parts.append(f"L {coords[0][0] + 0.1:.2f},{coords[0][1]:.2f}")
+                else:
+                    d_parts.extend(f"L {cx:.2f},{cy:.2f}" for cx, cy in coords[1:])
                 d_str = " ".join(d_parts)
-                dash_attr = ""
-                ls = s.spec.linestyle.lower()
-                if "dash" in ls or "--" in ls:
-                    dash_attr = ' stroke-dasharray="8,5"'
-                elif "dot" in ls or ":" in ls:
-                    dash_attr = ' stroke-dasharray="2,4"'
+                dash_attr = _dash_attr_for_linestyle(s.spec.linestyle)
                 lines.append(
                     f'      <path d="{d_str}" fill="none" stroke="{color_hex}" '
                     f'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"{dash_attr}/>'
@@ -335,26 +360,29 @@ def render_editable_svg(
             f'    <text id="chart-title" x="{plot_x + 0.5 * plot_w:.2f}" y="{margin_t - 18.0:.2f}" '
             f'text-anchor="middle" font-size="16" font-weight="600">{escape(meta.title)}</text>'
         )
-    if meta.x_axis.name:
+    x_label_full = _axis_label_with_unit(meta.x_axis)
+    y_label_full = _axis_label_with_unit(meta.y_axis)
+    if x_label_full:
         lines.append(
             f'    <text id="x-axis-label" x="{plot_x + 0.5 * plot_w:.2f}" y="{svg_h - 16.0:.2f}" '
-            f'text-anchor="middle" font-size="14" font-weight="500">{escape(meta.x_axis.name)}</text>'
+            f'text-anchor="middle" font-size="14" font-weight="500">{escape(x_label_full)}</text>'
         )
-    if meta.y_axis.name:
+    if y_label_full:
         yx = 24.0
         yy = plot_y + 0.5 * plot_h
         lines.append(
             f'    <text id="y-axis-label" x="{yx:.2f}" y="{yy:.2f}" '
             f'text-anchor="middle" font-size="14" font-weight="500" '
-            f'transform="rotate(-90 {yx:.2f} {yy:.2f})">{escape(meta.y_axis.name)}</text>'
+            f'transform="rotate(-90 {yx:.2f} {yy:.2f})">{escape(y_label_full)}</text>'
         )
     lines.append("  </g>")
 
     # Editable Legend
     if series_list:
-        max_name_chars = max(len(s.spec.name) for s in series_list)
-        # Estimate width generously for CJK + Latin
-        est_text_w = max(65.0, min(220.0, max_name_chars * 10.5))
+        def _est_text_px(txt: str) -> float:
+            return sum(13.0 if ord(ch) > 127 else 7.6 for ch in txt)
+
+        est_text_w = max(65.0, min(plot_w * 0.55, max(_est_text_px(s.spec.name) for s in series_list) + 12.0))
         leg_w = 46.0 + est_text_w
         row_h = 22.0
         leg_h = 14.0 + row_h * len(series_list)
@@ -375,9 +403,10 @@ def render_editable_svg(
                     f'fill="{color_hex}"/>'
                 )
             else:
+                dash_attr = _dash_attr_for_linestyle(s.spec.linestyle)
                 lines.append(
                     f'    <line x1="{lx + 10.0:.2f}" y1="{ry_mid:.2f}" x2="{lx + 30.0:.2f}" '
-                    f'y2="{ry_mid:.2f}" stroke="{color_hex}" stroke-width="2.6" stroke-linecap="round"/>'
+                    f'y2="{ry_mid:.2f}" stroke="{color_hex}" stroke-width="2.6" stroke-linecap="round"{dash_attr}/>'
                 )
             lines.append(
                 f'    <text x="{lx + 38.0:.2f}" y="{ry_mid + 4.5:.2f}">{escape(s.spec.name)}</text>'

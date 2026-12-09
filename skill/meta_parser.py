@@ -2,9 +2,10 @@
 """
 Defensive schema-agnostic parser for S05 meta.json files.
 
-Handles diverse English/Chinese field names, nested or flat axis layouts,
-hex/RGB/CSS/matplotlib/Chinese color specifications, and linear/log/height_ratio
-axis modes without hardcoding a single rigid schema.
+Handles diverse English/Chinese field names, wrapped root objects, list/dict/flat
+axis layouts, hex/RGB(0..255 or 0..1)/CSS/matplotlib/Chinese color specifications,
+LaTeX/Unicode scientific notation ticks, linear/log/height_ratio axis modes, and
+tracks unparsed keys for runtime diagnostics.
 """
 
 from __future__ import annotations
@@ -34,44 +35,78 @@ NAMED_COLORS: dict[str, tuple[int, int, int]] = {
     "c": (23, 190, 207),
     "magenta": (227, 119, 194),
     "m": (227, 119, 194),
+    "fuchsia": (255, 0, 255),
     "yellow": (230, 195, 0),
     "y": (230, 195, 0),
     "orange": (255, 127, 14),
+    "orangered": (255, 69, 0),
     "purple": (148, 103, 189),
+    "rebeccapurple": (102, 51, 153),
     "violet": (148, 103, 189),
+    "blueviolet": (138, 43, 226),
+    "darkviolet": (148, 0, 211),
+    "mediumpurple": (147, 112, 219),
+    "slateblue": (106, 90, 205),
     "brown": (140, 86, 75),
     "pink": (227, 119, 194),
+    "deeppink": (255, 20, 147),
+    "hotpink": (255, 105, 180),
+    "mediumvioletred": (199, 21, 133),
     "gray": (127, 127, 127),
     "grey": (127, 127, 127),
     "darkgray": (70, 70, 70),
     "darkgrey": (70, 70, 70),
+    "dimgray": (105, 105, 105),
+    "dimgrey": (105, 105, 105),
     "lightgray": (185, 185, 185),
     "lightgrey": (185, 185, 185),
+    "silver": (192, 192, 192),
+    "slategray": (112, 128, 144),
+    "slategrey": (112, 128, 144),
     "navy": (0, 0, 128),
     "darkblue": (0, 51, 128),
+    "mediumblue": (0, 0, 205),
+    "midnightblue": (25, 25, 112),
+    "dodgerblue": (30, 144, 255),
+    "deepskyblue": (0, 191, 255),
+    "cornflowerblue": (100, 149, 237),
     "lightblue": (100, 175, 230),
     "skyblue": (110, 185, 235),
     "steelblue": (70, 130, 180),
     "royalblue": (65, 105, 225),
     "teal": (0, 128, 128),
+    "darkcyan": (0, 139, 139),
     "darkgreen": (0, 100, 0),
+    "forestgreen": (34, 139, 34),
+    "seagreen": (46, 139, 87),
+    "mediumseagreen": (60, 179, 113),
     "lightgreen": (120, 200, 120),
     "lime": (50, 205, 50),
+    "limegreen": (50, 205, 50),
+    "springgreen": (0, 255, 127),
+    "yellowgreen": (154, 205, 50),
     "olive": (128, 128, 0),
     "darkred": (139, 0, 0),
     "crimson": (220, 20, 60),
     "firebrick": (178, 34, 34),
+    "indianred": (205, 92, 92),
     "coral": (255, 127, 80),
     "salmon": (250, 128, 114),
     "tomato": (255, 99, 71),
     "darkorange": (255, 140, 0),
     "gold": (235, 185, 0),
+    "goldenrod": (218, 165, 32),
+    "darkgoldenrod": (184, 134, 11),
+    "khaki": (240, 230, 140),
     "indigo": (75, 0, 130),
     "maroon": (128, 0, 0),
     "turquoise": (64, 224, 208),
     "aqua": (0, 200, 215),
     "chocolate": (210, 105, 30),
     "sienna": (160, 82, 45),
+    "peru": (205, 133, 63),
+    "sandybrown": (244, 164, 96),
+    "tan": (210, 180, 140),
     "plum": (180, 110, 180),
     "orchid": (218, 112, 214),
     # matplotlib tab / C0-C9
@@ -101,26 +136,41 @@ NAMED_COLORS: dict[str, tuple[int, int, int]] = {
     "深红": (150, 20, 30),
     "暗红": (150, 20, 30),
     "酒红": (140, 20, 45),
+    "品红": (220, 30, 140),
+    "玫红": (225, 45, 130),
+    "紫红": (185, 35, 135),
+    "绯红": (220, 20, 60),
     "粉": (227, 119, 194),
     "粉色": (227, 119, 194),
     "粉红": (235, 120, 165),
     "蓝": (31, 119, 180),
     "蓝色": (31, 119, 180),
     "深蓝": (15, 60, 140),
+    "宝蓝": (30, 80, 200),
+    "藏青": (20, 40, 95),
     "浅蓝": (100, 175, 230),
+    "淡蓝": (115, 185, 235),
     "天蓝": (80, 170, 230),
+    "湖蓝": (30, 165, 210),
     "青": (23, 190, 207),
     "青色": (23, 190, 207),
     "绿": (44, 160, 44),
     "绿色": (44, 160, 44),
     "深绿": (15, 110, 45),
+    "墨绿": (15, 90, 45),
+    "草绿": (105, 185, 55),
+    "翠绿": (30, 175, 95),
     "浅绿": (110, 200, 110),
+    "淡绿": (125, 205, 125),
     "橙": (255, 127, 14),
     "橙色": (255, 127, 14),
     "橘": (255, 127, 14),
     "橘色": (255, 127, 14),
     "黄": (230, 195, 0),
     "黄色": (230, 195, 0),
+    "亮黄": (245, 215, 0),
+    "鹅黄": (245, 215, 70),
+    "土黄": (195, 155, 45),
     "金": (220, 175, 20),
     "金色": (220, 175, 20),
     "紫": (148, 103, 189),
@@ -136,7 +186,25 @@ NAMED_COLORS: dict[str, tuple[int, int, int]] = {
     "灰色": (127, 127, 127),
     "深灰": (70, 70, 70),
     "浅灰": (180, 180, 180),
+    "银灰": (192, 192, 192),
 }
+
+_OMITTED_COLOR_TOKENS = {"", "auto", "unknown", "none", "null", "default", "n/a", "na"}
+
+_SUPERSCRIPT_MAP = str.maketrans({
+    "⁰": "0",
+    "¹": "1",
+    "²": "2",
+    "³": "3",
+    "⁴": "4",
+    "⁵": "5",
+    "⁶": "6",
+    "⁷": "7",
+    "⁸": "8",
+    "⁹": "9",
+    "⁻": "-",
+    "⁺": "+",
+})
 
 
 @dataclass
@@ -173,6 +241,7 @@ class PlotMeta:
     series: list[SeriesSpec] = field(default_factory=list)
     plot_box_hint: tuple[float, float, float, float] | None = None  # (x_left, x_right, y_top, y_bottom)
     raw: dict[str, Any] = field(default_factory=dict)
+    unparsed_keys: list[str] = field(default_factory=list)
 
 
 def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
@@ -182,15 +251,18 @@ def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
 
 def parse_color(val: Any) -> tuple[tuple[int, int, int], str, bool]:
     """
-    Parse hex, RGB tuple/list, rgb(...) string, CSS/matplotlib/Chinese color name.
+    Parse hex, RGB tuple/list ([0..255] or [0..1]), rgb(...) string, CSS/matplotlib/Chinese color name.
     Returns (rgb_tuple, hex_str, is_generic_named_color).
     """
     if isinstance(val, (list, tuple)) and len(val) >= 3:
         nums = [float(v) for v in val[:3]]
-        if all(0.0 <= n <= 1.0 for n in nums) and any(0.0 < n < 1.0 for n in nums):
-            rgb = tuple(int(round(n * 255)) for n in nums)
+        is_unit_scale = all(0.0 <= n <= 1.0 for n in nums) and (
+            any(isinstance(v, float) for v in val[:3]) or (0.0 < max(nums) <= 1.0)
+        )
+        if is_unit_scale:
+            rgb = tuple(int(round(n * 255.0)) for n in nums)
         else:
-            rgb = tuple(int(round(max(0, min(255, n)))) for n in nums)
+            rgb = tuple(int(round(max(0.0, min(255.0, n)))) for n in nums)
         return (rgb[0], rgb[1], rgb[2]), rgb_to_hex(rgb), False
 
     if isinstance(val, dict):
@@ -201,7 +273,7 @@ def parse_color(val: Any) -> tuple[tuple[int, int, int], str, bool]:
                 return parse_color(val[k])
 
     s = str(val or "").strip()
-    if not s:
+    if not s or s.lower() in _OMITTED_COLOR_TOKENS:
         return (31, 119, 180), "#1f77b4", True
 
     # rgb(r, g, b) or rgba(...)
@@ -209,7 +281,11 @@ def parse_color(val: Any) -> tuple[tuple[int, int, int], str, bool]:
         r"rgba?\s*\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)", s, flags=re.IGNORECASE
     )
     if m_rgb:
-        return parse_color([float(m_rgb.group(1)), float(m_rgb.group(2)), float(m_rgb.group(3))])
+        raw_parts = [m_rgb.group(1), m_rgb.group(2), m_rgb.group(3)]
+        parsed_parts: list[int | float] = [
+            float(p) if "." in p else int(p) for p in raw_parts
+        ]
+        return parse_color(parsed_parts)
 
     # Hex string: #rrggbb, rrggbb, #rgb, #rrggbbaa
     s_hex = s[1:] if s.startswith("#") else s
@@ -245,16 +321,50 @@ def parse_color(val: Any) -> tuple[tuple[int, int, int], str, bool]:
     except Exception:
         pass
 
-    # Substring match on Chinese/English named colors
+    # Substring match on Chinese/English named colors:
+    # Skip only 1-char ASCII (e.g. 'r','g','b','k','w','c','m','y'), KEEP 1-char CJK colors (红/蓝/绿/黄/...)
     for cname, rgb in sorted(NAMED_COLORS.items(), key=lambda kv: -len(kv[0])):
-        if len(cname) >= 2 and cname in key:
+        if len(cname) == 1 and cname.isascii():
+            continue
+        if cname in key or cname in s:
             return rgb, rgb_to_hex(rgb), True
 
     return (31, 119, 180), "#1f77b4", True
 
 
+def _normalize_numeric_str(s: str) -> str:
+    """Clean LaTeX math wrappers, Unicode superscripts, and Unicode minus/dashes."""
+    s = s.strip()
+    # Strip enclosing $ ... $
+    if s.startswith("$") and s.endswith("$") and len(s) >= 2:
+        s = s[1:-1].strip()
+    s = s.replace("$", "")
+    # Unwrap \mathdefault{...}, \mathrm{...}, \text{...}, \mathbf{...}, \mathsf{...}
+    for _ in range(3):
+        new_s = re.sub(
+            r"\\(?:mathdefault|mathrm|text|mathbf|mathsf|mathit)\s*\{([^{}]*)\}",
+            r"\1",
+            s,
+        )
+        if new_s == s:
+            break
+        s = new_s
+    # Normalize LaTeX multiplication commands
+    s = re.sub(r"\\(?:times|cdot)\b", "x", s)
+    # Convert contiguous Unicode superscript runs (e.g. 10⁻² -> 10^{-2})
+    s = re.sub(
+        r"([⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]+)",
+        lambda m: "^{" + m.group(1).translate(_SUPERSCRIPT_MAP) + "}",
+        s,
+    )
+    # Normalize Unicode minus, en-dash, em-dash, and commas
+    s = re.sub(r"[\u2212\u2013\u2014−–—]", "-", s)
+    s = s.replace(",", "").strip()
+    return s
+
+
 def parse_numeric_token(tok: Any) -> float | None:
-    """Parse numeric tick value from number, '10^2', '10^{-2}', '1e-3', '50%', etc."""
+    """Parse numeric tick value from number, '10^2', '$10^{-2}$', '10⁻²', '-10^3', '1e-3', '50%', etc."""
     if isinstance(tok, (int, float)) and not isinstance(tok, bool):
         val = float(tok)
         return val if math.isfinite(val) else None
@@ -265,18 +375,17 @@ def parse_numeric_token(tok: Any) -> float | None:
                 if res is not None:
                     return res
         return None
-    s = str(tok or "").strip()
+    s = _normalize_numeric_str(str(tok or ""))
     if not s:
         return None
-    # Handle unicode minus and spaces
-    s = s.replace("\u2212", "-").replace("−", "-").replace(",", "").strip()
-    # Handle 10^k or 10^{k} or 10**k
-    m_pow = re.fullmatch(r"10\s*(?:\^|\*\*)\s*\{?\s*([+-]?\d+(?:\.\d+)?)\s*\}?", s)
+    # Handle [+-]?10^k or [+-]?10^{k} or [+-]?10**k
+    m_pow = re.fullmatch(r"([+-]?)\s*10\s*(?:\^|\*\*)\s*\{?\s*([+-]?\d+(?:\.\d+)?)\s*\}?", s)
     if m_pow:
-        return 10.0 ** float(m_pow.group(1))
-    # Handle a x 10^k
+        sign = -1.0 if m_pow.group(1) == "-" else 1.0
+        return sign * (10.0 ** float(m_pow.group(2)))
+    # Handle a x 10^k (supports x, ×, *, \times normalized to x)
     m_sci = re.fullmatch(
-        r"([+-]?\d+(?:\.\d+)?)\s*[x×*]\s*10\s*(?:\^|\*\*)\s*\{?\s*([+-]?\d+)\s*\}?",
+        r"([+-]?\d+(?:\.\d+)?)\s*[x×*]\s*10\s*(?:\^|\*\*)\s*\{?\s*([+-]?\d+(?:\.\d+)?)\s*\}?",
         s,
         flags=re.IGNORECASE,
     )
@@ -291,7 +400,12 @@ def parse_numeric_token(tok: Any) -> float | None:
         return None
 
 
-def normalize_axis_mode(val: Any, label: str = "", ticks: list[float] | None = None) -> str:
+def normalize_axis_mode(
+    val: Any,
+    label: str = "",
+    ticks: list[float] | None = None,
+    extra_text: str = "",
+) -> str:
     s = str(val or "").strip().lower()
     if any(
         k in s
@@ -310,6 +424,7 @@ def normalize_axis_mode(val: Any, label: str = "", ticks: list[float] | None = N
             "相对",
             "归一",
             "百分",
+            "占比",
         )
     ):
         return "height_ratio"
@@ -318,10 +433,30 @@ def normalize_axis_mode(val: Any, label: str = "", ticks: list[float] | None = N
     if any(k in s for k in ("lin", "线性", "normal", "numeric", "scalar")):
         return "linear"
 
-    # Heuristic fallback if mode omitted: check label for height ratio keywords
-    lbl = label.lower()
-    if any(k in lbl for k in ("height ratio", "box height", "高度比例", "坐标框高度")):
+    # Check label + unit/description/note/meaning for height_ratio cues BEFORE defaulting to linear
+    combined = f"{label} {extra_text}".lower()
+    if any(
+        k in combined
+        for k in (
+            "height_ratio",
+            "height ratio",
+            "relative_height",
+            "relative height",
+            "box_height",
+            "box height",
+            "高度占比",
+            "框高比例",
+            "相对高度",
+            "占坐标框高度",
+            "高度比例",
+            "坐标框高度",
+        )
+    ):
         return "height_ratio"
+    # If no numeric ticks were provided and label/unit indicates arbitrary units ("a.u.")
+    if (not ticks) and any(k in combined for k in ("a.u.", "arb. unit", "arbitrary unit", "任意单位")):
+        return "height_ratio"
+
     # Check if ticks are strictly positive geometric powers of 10 (e.g. 0.01, 0.1, 1, 10, 100)
     if ticks and len(ticks) >= 4 and all(t > 0 for t in ticks):
         sorted_t = sorted(ticks)
@@ -341,8 +476,13 @@ def normalize_chart_type(val: Any) -> str:
             "hist",
             "stem",
             "stick",
+            "lollipop",
+            "impulse",
             "vbar",
             "竖棒",
+            "棒图",
+            "棒状图",
+            "脉冲",
             "柱",
             "条形",
         )
@@ -353,25 +493,63 @@ def normalize_chart_type(val: Any) -> str:
     return "line"
 
 
-def _first_present(d: dict[str, Any], keys: tuple[str, ...], default: Any = None) -> Any:
+def _first_present(
+    d: dict[str, Any],
+    keys: tuple[str, ...],
+    default: Any = None,
+    consumed: set[str] | None = None,
+) -> Any:
     for k in keys:
         if k in d and d[k] is not None:
+            if consumed is not None:
+                consumed.add(k)
             return d[k]
     # Case-insensitive fallback
-    lower_map = {str(k).lower(): v for k, v in d.items() if v is not None}
+    lower_key_map = {str(k).lower(): k for k, v in d.items() if v is not None}
     for k in keys:
-        if k.lower() in lower_map:
-            return lower_map[k.lower()]
+        lk = k.lower()
+        if lk in lower_key_map:
+            orig_k = lower_key_map[lk]
+            if consumed is not None:
+                consumed.add(orig_k)
+            return d[orig_k]
     return default
 
 
-def _parse_axis(raw: dict[str, Any], axis_char: str) -> AxisSpec:
+def _unwrap_root(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Unwrap single root container keys (chart, plot, figure, meta, metadata, config).
+    Returns (unwrapped_dict, preserved_outer_extras).
+    """
+    wrapper_keys = ("chart", "plot", "figure", "meta", "metadata", "config")
+    preserved: dict[str, Any] = {}
+    cur = raw
+    for _ in range(2):
+        if len(cur) == 1:
+            only_k, only_v = next(iter(cur.items()))
+            if str(only_k).lower() in wrapper_keys and isinstance(only_v, dict):
+                cur = only_v
+                continue
+        elif len(cur) == 2:
+            # Allow wrapper + case_id/task_id/version
+            meta_like = [k for k in cur if str(k).lower() in wrapper_keys and isinstance(cur[k], dict)]
+            other = [k for k in cur if k not in meta_like]
+            if len(meta_like) == 1 and len(other) == 1 and str(other[0]).lower() in ("case_id", "task_id", "id", "version"):
+                preserved[other[0]] = cur[other[0]]
+                cur = cur[meta_like[0]]
+                continue
+        break
+    return cur, preserved
+
+
+def _find_axis_subdict(
+    raw: dict[str, Any],
+    axis_char: str,
+    consumed_top: set[str],
+) -> tuple[dict[str, Any], str]:
     ax_upper = axis_char.upper()
     ax_lower = axis_char.lower()
     zh_names = ("横轴", "x轴", "X轴") if ax_lower == "x" else ("纵轴", "y轴", "Y轴")
-
-    # Find nested axis dict if present
-    sub: dict[str, Any] = {}
     candidate_keys = (
         f"{ax_lower}_axis",
         f"{ax_lower}axis",
@@ -380,40 +558,101 @@ def _parse_axis(raw: dict[str, Any], axis_char: str) -> AxisSpec:
         ax_upper,
         *zh_names,
     )
-    for parent in (raw, raw.get("axes", {}) if isinstance(raw.get("axes"), dict) else {}):
-        if not isinstance(parent, dict):
-            continue
-        found = _first_present(parent, candidate_keys)
-        if isinstance(found, dict):
-            sub = found
-            break
 
-    # Helper that checks nested axis dict first, then flat top-level prefixed keys
-    def get_ax(sub_keys: tuple[str, ...], flat_suffixes: tuple[str, ...], default: Any = None) -> Any:
+    # 1) Direct top-level dict
+    found = _first_present(raw, candidate_keys, consumed=consumed_top)
+    if isinstance(found, dict):
+        return found, f"{ax_lower}_axis"
+
+    # 2) Nested under raw["axes"] (dict OR list)
+    axes_obj = _first_present(raw, ("axes", "axis", "坐标轴"), consumed=consumed_top)
+    if isinstance(axes_obj, dict):
+        found = _first_present(axes_obj, candidate_keys)
+        if isinstance(found, dict):
+            return found, f"axes.{ax_lower}"
+    elif isinstance(axes_obj, list):
+        target_orient = "horizontal" if ax_lower == "x" else "vertical"
+        for item in axes_obj:
+            if not isinstance(item, dict):
+                continue
+            tag = str(
+                _first_present(item, ("axis", "id", "dim", "direction", "orientation", "which", "轴"), "")
+                or ""
+            ).strip().lower()
+            if tag in (ax_lower, f"{ax_lower}_axis", f"{ax_lower}axis", target_orient, *(z.lower() for z in zh_names)):
+                return item, f"axes[{ax_lower}]"
+
+    return {}, ""
+
+
+def _parse_axis(
+    raw: dict[str, Any],
+    axis_char: str,
+    consumed_top: set[str],
+    unparsed: list[str],
+) -> AxisSpec:
+    ax_lower = axis_char.lower()
+    zh_prefixes = ("横轴", "x轴", "X轴") if ax_lower == "x" else ("纵轴", "y轴", "Y轴")
+
+    sub, sub_prefix = _find_axis_subdict(raw, axis_char, consumed_top)
+    consumed_sub: set[str] = set()
+    if sub:
+        # Mark axis identifier keys as consumed if axis came from a list
+        for id_k in ("axis", "id", "dim", "direction", "orientation", "which", "轴"):
+            if id_k in sub:
+                consumed_sub.add(id_k)
+
+    def get_ax(
+        sub_keys: tuple[str, ...],
+        flat_suffixes: tuple[str, ...],
+        zh_suffixes: tuple[str, ...] = (),
+        default: Any = None,
+    ) -> Any:
         if sub:
-            val = _first_present(sub, sub_keys)
+            val = _first_present(sub, sub_keys, consumed=consumed_sub)
             if val is not None:
                 return val
-        flat_keys = tuple(f"{ax_lower}_{sfx}" for sfx in flat_suffixes) + tuple(
-            f"{ax_lower}{sfx}" for sfx in flat_suffixes
+        flat_keys = (
+            tuple(f"{ax_lower}_{sfx}" for sfx in flat_suffixes)
+            + tuple(f"{ax_lower}{sfx}" for sfx in flat_suffixes)
+            + tuple(f"{zp}{zs}" for zp in zh_prefixes for zs in zh_suffixes)
         )
-        return _first_present(raw, flat_keys, default)
+        return _first_present(raw, flat_keys, default, consumed=consumed_top)
 
     label = str(
-        get_ax(("label", "name", "title", "text", "名称", "轴名称", "标签"), ("label", "name", "title"), "")
+        get_ax(
+            ("label", "name", "title", "text", "名称", "轴名称", "标签"),
+            ("label", "name", "title"),
+            ("名称", "标签", "标题"),
+            "",
+        )
         or ""
     ).strip()
-    unit = str(get_ax(("unit", "units", "单位"), ("unit",), "") or "").strip()
+    unit = str(
+        get_ax(("unit", "units", "单位"), ("unit", "units"), ("单位",), "") or ""
+    ).strip()
+    desc_text = " ".join(
+        str(v)
+        for v in (
+            unit,
+            get_ax(("description", "desc", "说明", "描述"), ("description", "desc"), ("说明",), ""),
+            get_ax(("note", "notes", "备注"), ("note",), ("备注",), ""),
+            get_ax(("meaning", "含义"), ("meaning",), ("含义",), ""),
+        )
+        if v
+    )
 
     # Ticks (numeric or categorical string labels)
     raw_ticks = get_ax(
         ("ticks", "tick_values", "major_ticks", "values", "categories", "刻度", "坐标刻度", "类别"),
         ("ticks", "tick_values", "categories"),
+        ("刻度", "坐标刻度", "类别"),
         [],
     )
     raw_tick_labels = get_ax(
         ("tick_labels", "ticklabels", "labels", "category_labels", "刻度标签", "类别标签"),
         ("tick_labels", "labels", "categories"),
+        ("刻度标签", "标签"),
         [],
     )
 
@@ -425,8 +664,8 @@ def _parse_axis(raw: dict[str, Any], axis_char: str) -> AxisSpec:
     if isinstance(raw_ticks, list) and len(raw_ticks) > 0:
         parsed_nums = [parse_numeric_token(item) for item in raw_ticks]
         non_numeric_count = sum(1 for n in parsed_nums if n is None)
-        if non_numeric_count > 0:
-            # Categorical string ticks (e.g. ["Ctrl", "Low", "Mid", "High"])
+        # Only flip axis to categorical when > 50% of tick tokens are non-numeric
+        if non_numeric_count > len(raw_ticks) / 2.0:
             is_categorical = True
             for idx, item in enumerate(raw_ticks):
                 ticks.append(float(idx))
@@ -438,41 +677,60 @@ def _parse_axis(raw: dict[str, Any], axis_char: str) -> AxisSpec:
                     tick_labels.append(str(item))
                 if isinstance(item, dict):
                     px = _first_present(item, ("pixel", "px", "pos", "position", ax_lower))
-                    if px is not None and parse_numeric_token(px) is not None:
-                        pixel_ticks.append((float(parse_numeric_token(px)), float(idx)))
+                    px_val = parse_numeric_token(px) if px is not None else None
+                    if px_val is not None:
+                        pixel_ticks.append((float(px_val), float(idx)))
         else:
+            non_num_label_cnt = 0
+            total_lbl_cnt = 0
             for idx, (item, num) in enumerate(zip(raw_ticks, parsed_nums)):
-                assert num is not None
+                if num is None:
+                    # Skip isolated non-numeric tick without poisoning numeric/log axis
+                    continue
                 ticks.append(num)
                 if isinstance(raw_tick_labels, list) and idx < len(raw_tick_labels):
                     lbl = str(raw_tick_labels[idx])
                     tick_labels.append(lbl)
+                    total_lbl_cnt += 1
                     if parse_numeric_token(lbl) is None and lbl.strip():
-                        is_categorical = True
+                        non_num_label_cnt += 1
                 elif isinstance(item, dict) and "label" in item:
                     lbl = str(item["label"])
                     tick_labels.append(lbl)
+                    total_lbl_cnt += 1
                     if parse_numeric_token(lbl) is None and lbl.strip():
-                        is_categorical = True
+                        non_num_label_cnt += 1
                 else:
                     tick_labels.append(str(item) if not isinstance(item, dict) else f"{num:g}")
                 if isinstance(item, dict):
                     px = _first_present(item, ("pixel", "px", "pos", "position", ax_lower))
-                    if px is not None and parse_numeric_token(px) is not None:
-                        pixel_ticks.append((float(parse_numeric_token(px)), num))
+                    px_val = parse_numeric_token(px) if px is not None else None
+                    if px_val is not None:
+                        pixel_ticks.append((float(px_val), num))
+            if total_lbl_cnt > 0 and non_num_label_cnt > total_lbl_cnt / 2.0:
+                is_categorical = True
     elif isinstance(raw_tick_labels, list) and len(raw_tick_labels) > 0:
-        is_categorical = True
-        for idx, lbl in enumerate(raw_tick_labels):
-            ticks.append(float(idx))
-            tick_labels.append(str(lbl))
+        parsed_lbls = [parse_numeric_token(lbl) for lbl in raw_tick_labels]
+        non_num = sum(1 for n in parsed_lbls if n is None)
+        if non_num > len(raw_tick_labels) / 2.0:
+            is_categorical = True
+            for idx, lbl in enumerate(raw_tick_labels):
+                ticks.append(float(idx))
+                tick_labels.append(str(lbl))
+        else:
+            for lbl, num in zip(raw_tick_labels, parsed_lbls):
+                if num is not None:
+                    ticks.append(num)
+                    tick_labels.append(str(lbl))
 
     # Mode
     raw_mode = get_ax(
         ("type", "scale", "mode", "axis_type", "kind", "类型", "轴类型", "尺度"),
         ("type", "scale", "mode", "axis_type"),
+        ("类型", "尺度"),
         "",
     )
-    mode = normalize_axis_mode(raw_mode, label=label, ticks=ticks)
+    mode = normalize_axis_mode(raw_mode, label=label, ticks=ticks, extra_text=desc_text)
     if ax_lower == "x":
         # Task spec states X-axis is linear
         mode = "linear"
@@ -483,6 +741,7 @@ def _parse_axis(raw: dict[str, Any], axis_char: str) -> AxisSpec:
     raw_range = get_ax(
         ("limits", "range", "lim", "bounds", "domain", "span", "范围", "区间"),
         ("limits", "range", "lim", "bounds"),
+        ("范围", "区间"),
         None,
     )
     if isinstance(raw_range, (list, tuple)) and len(raw_range) >= 2:
@@ -498,8 +757,12 @@ def _parse_axis(raw: dict[str, Any], axis_char: str) -> AxisSpec:
             limits = (lo, hi)
             explicit_limits = True
     else:
-        lo = parse_numeric_token(get_ax(("min", "low", "start", "vmin", "最小", "最小值"), ("min", "low", "start")))
-        hi = parse_numeric_token(get_ax(("max", "high", "end", "vmax", "最大", "最大值"), ("max", "high", "end")))
+        lo = parse_numeric_token(
+            get_ax(("min", "low", "start", "vmin", "最小", "最小值"), ("min", "low", "start"), ("最小值",))
+        )
+        hi = parse_numeric_token(
+            get_ax(("max", "high", "end", "vmax", "最大", "最大值"), ("max", "high", "end"), ("最大值",))
+        )
         if lo is not None and hi is not None and lo != hi:
             limits = (lo, hi)
             explicit_limits = True
@@ -507,10 +770,11 @@ def _parse_axis(raw: dict[str, Any], axis_char: str) -> AxisSpec:
     # Fallback limits for height_ratio or from ticks
     if limits is None:
         if mode == "height_ratio":
-            if "%" in unit or "%" in label or "percent" in label.lower() or "百分" in label:
-                limits = (0.0, 100.0)
-            elif ticks and len(ticks) >= 2:
+            # Respect explicit ticks range first (never override e.g. [0,20,40,60,80] with (0,100) just for '%')
+            if ticks and len(ticks) >= 2:
                 limits = (min(ticks), max(ticks))
+            elif "%" in unit or "%" in label or "percent" in label.lower() or "百分" in label:
+                limits = (0.0, 100.0)
             else:
                 limits = (0.0, 1.0)
             explicit_limits = True
@@ -527,6 +791,12 @@ def _parse_axis(raw: dict[str, Any], axis_char: str) -> AxisSpec:
         ticks = [p[0] for p in paired]
         tick_labels = [p[1] for p in paired]
 
+    # Record unparsed keys in nested axis dict
+    if sub:
+        for k in sub:
+            if k not in consumed_sub:
+                unparsed.append(f"{sub_prefix}.{k}")
+
     return AxisSpec(
         name=label,
         mode=mode,
@@ -540,11 +810,41 @@ def _parse_axis(raw: dict[str, Any], axis_char: str) -> AxisSpec:
     )
 
 
-def _parse_series(raw: dict[str, Any], default_chart_type: str) -> list[SeriesSpec]:
+def _is_color_omitted(val: Any) -> bool:
+    if val is None:
+        return True
+    if isinstance(val, str) and val.strip().lower() in _OMITTED_COLOR_TOKENS:
+        return True
+    return False
+
+
+def _parse_series(
+    raw: dict[str, Any],
+    default_chart_type: str,
+    consumed_top: set[str],
+    unparsed: list[str],
+) -> list[SeriesSpec]:
     raw_series = _first_present(
         raw,
-        ("series", "curves", "data_series", "lines", "bars", "items", "legend", "系列", "数据系列"),
+        (
+            "series",
+            "datasets",
+            "traces",
+            "plots",
+            "curves",
+            "data",
+            "data_series",
+            "lines",
+            "bars",
+            "items",
+            "legend",
+            "系列",
+            "数据系列",
+            "竖棒",
+            "曲线",
+        ),
         [],
+        consumed=consumed_top,
     )
     default_palette = [
         "#1f77b4",
@@ -558,16 +858,34 @@ def _parse_series(raw: dict[str, Any], default_chart_type: str) -> list[SeriesSp
     ]
     specs: list[SeriesSpec] = []
 
+    # Support parallel dict {"labels": [...], "colors": [...]} or {"names": [...], "colors": [...]}
     if isinstance(raw_series, dict):
-        items = []
-        for k, v in raw_series.items():
-            if isinstance(v, dict):
-                entry = dict(v)
-                entry.setdefault("name", k)
+        p_labels = _first_present(raw_series, ("labels", "names", "series_names", "名称"))
+        p_colors = _first_present(raw_series, ("colors", "colours", "palette", "颜色"))
+        if isinstance(p_labels, list):
+            p_types = _first_present(raw_series, ("types", "chart_types", "kinds", "类型"))
+            p_styles = _first_present(raw_series, ("linestyles", "styles", "线型"))
+            items = []
+            for idx, lbl in enumerate(p_labels):
+                entry: dict[str, Any] = {"name": str(lbl)}
+                if isinstance(p_colors, list) and idx < len(p_colors):
+                    entry["color"] = p_colors[idx]
+                if isinstance(p_types, list) and idx < len(p_types):
+                    entry["type"] = p_types[idx]
+                if isinstance(p_styles, list) and idx < len(p_styles):
+                    entry["linestyle"] = p_styles[idx]
                 items.append(entry)
-            else:
-                items.append({"name": k, "color": v})
-        raw_series = items
+            raw_series = items
+        else:
+            items = []
+            for k, v in raw_series.items():
+                if isinstance(v, dict):
+                    entry = dict(v)
+                    entry.setdefault("name", k)
+                    items.append(entry)
+                else:
+                    items.append({"name": k, "color": v})
+            raw_series = items
 
     if not isinstance(raw_series, list):
         raw_series = []
@@ -590,15 +908,26 @@ def _parse_series(raw: dict[str, Any], default_chart_type: str) -> list[SeriesSp
         if not isinstance(item, dict):
             continue
 
+        consumed_item: set[str] = set()
+        style_dict = item.get("style") if isinstance(item.get("style"), dict) else None
+        if style_dict is not None:
+            consumed_item.add("style")
+
         name = str(
-            _first_present(item, ("name", "label", "series", "id", "title", "名称", "系列名称"), f"series_{idx + 1}")
+            _first_present(
+                item,
+                ("name", "label", "series", "id", "title", "名称", "系列名称"),
+                f"series_{idx + 1}",
+                consumed=consumed_item,
+            )
         ).strip()
-        color_raw_val = _first_present(
-            item,
-            ("color", "hex", "rgb", "colour", "stroke", "fill", "line_color", "bar_color", "颜色"),
-            None,
-        )
-        color_omitted = color_raw_val is None or (isinstance(color_raw_val, str) and not color_raw_val.strip())
+
+        color_keys = ("color", "hex", "rgb", "colour", "stroke", "fill", "line_color", "bar_color", "颜色")
+        color_raw_val = _first_present(item, color_keys, None, consumed=consumed_item)
+        if color_raw_val is None and style_dict is not None:
+            color_raw_val = _first_present(style_dict, color_keys, None)
+
+        color_omitted = _is_color_omitted(color_raw_val)
         if color_omitted:
             rgb, hx, _ = parse_color(default_palette[idx % len(default_palette)])
             is_named = True
@@ -606,13 +935,26 @@ def _parse_series(raw: dict[str, Any], default_chart_type: str) -> list[SeriesSp
         else:
             rgb, hx, is_named = parse_color(color_raw_val)
             color_raw_str = str(color_raw_val)
-        s_type_raw = _first_present(
-            item,
-            ("type", "chart_type", "kind", "plot_type", "geom", "类型", "图表类型"),
-            default_chart_type,
-        )
+
+        type_keys = ("type", "chart_type", "kind", "plot_type", "geom", "类型", "图表类型")
+        s_type_raw = _first_present(item, type_keys, None, consumed=consumed_item)
+        if s_type_raw is None and style_dict is not None:
+            s_type_raw = _first_present(style_dict, type_keys, None)
         s_type = normalize_chart_type(s_type_raw) if s_type_raw else default_chart_type
-        linestyle = str(_first_present(item, ("linestyle", "line_style", "style", "dash", "线型"), "solid") or "solid")
+
+        ls_keys = ("linestyle", "line_style", "dash", "线型")
+        linestyle_val = _first_present(item, ls_keys, None, consumed=consumed_item)
+        if linestyle_val is None and style_dict is not None:
+            linestyle_val = _first_present(style_dict, ("linestyle", "line_style", "dash", "line", "线型"), None)
+        if linestyle_val is None and isinstance(item.get("style"), str):
+            linestyle_val = item["style"]
+            consumed_item.add("style")
+        linestyle = str(linestyle_val or "solid")
+
+        for k in item:
+            if k not in consumed_item:
+                unparsed.append(f"series[{idx}].{k}")
+
         specs.append(
             SeriesSpec(
                 name=name,
@@ -642,8 +984,13 @@ def _parse_series(raw: dict[str, Any], default_chart_type: str) -> list[SeriesSp
     return specs
 
 
-def _parse_plot_box_hint(raw: dict[str, Any]) -> tuple[float, float, float, float] | None:
-    box = _first_present(raw, ("plot_box", "axes_bbox", "plot_area", "bbox", "frame_box"), None)
+def _parse_plot_box_hint(
+    raw: dict[str, Any],
+    consumed_top: set[str],
+) -> tuple[float, float, float, float] | None:
+    box = _first_present(
+        raw, ("plot_box", "axes_bbox", "plot_area", "bbox", "frame_box"), None, consumed=consumed_top
+    )
     if isinstance(box, dict):
         xl = parse_numeric_token(_first_present(box, ("x_left", "left", "x0", "xmin")))
         xr = parse_numeric_token(_first_present(box, ("x_right", "right", "x1", "xmax")))
@@ -654,7 +1001,6 @@ def _parse_plot_box_hint(raw: dict[str, Any]) -> tuple[float, float, float, floa
     elif isinstance(box, (list, tuple)) and len(box) == 4:
         vals = [parse_numeric_token(v) for v in box]
         if all(v is not None for v in vals):
-            # Assume [x_left, y_top, x_right, y_bottom] or check ordering
             a, b, c, d = (float(v) for v in vals)
             if c > a and d > b:
                 return (a, c, b, d)
@@ -662,19 +1008,41 @@ def _parse_plot_box_hint(raw: dict[str, Any]) -> tuple[float, float, float, floa
 
 
 def load_meta(meta_path: str | Path) -> PlotMeta:
-    raw = json.loads(Path(meta_path).read_text(encoding="utf-8-sig"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"meta.json root must be an object, got {type(raw).__name__}")
+    raw_loaded = json.loads(Path(meta_path).read_text(encoding="utf-8-sig"))
+    if not isinstance(raw_loaded, dict):
+        raise ValueError(f"meta.json root must be an object, got {type(raw_loaded).__name__}")
 
-    title = str(_first_present(raw, ("title", "caption", "name", "标题", "图名"), "") or "").strip()
+    raw, outer_extras = _unwrap_root(raw_loaded)
+    if outer_extras:
+        raw = {**outer_extras, **raw}
+
+    consumed_top: set[str] = set()
+    unparsed: list[str] = []
+
+    # Mark benign metadata keys as consumed
+    for benign in ("case_id", "task_id", "id", "version", "description", "notes", "note", "source"):
+        if benign in raw:
+            consumed_top.add(benign)
+
+    title = str(
+        _first_present(raw, ("title", "caption", "name", "标题", "图名"), "", consumed=consumed_top) or ""
+    ).strip()
     top_type_raw = _first_present(
-        raw, ("chart_type", "plot_type", "type", "kind", "chart", "图表类型", "类型"), "line"
+        raw,
+        ("chart_type", "plot_type", "type", "kind", "chart", "图表类型", "类型"),
+        "line",
+        consumed=consumed_top,
     )
     default_chart_type = normalize_chart_type(top_type_raw)
 
-    x_axis = _parse_axis(raw, "x")
-    y_axis = _parse_axis(raw, "y")
-    series = _parse_series(raw, default_chart_type)
+    x_axis = _parse_axis(raw, "x", consumed_top, unparsed)
+    y_axis = _parse_axis(raw, "y", consumed_top, unparsed)
+    series = _parse_series(raw, default_chart_type, consumed_top, unparsed)
+    box_hint = _parse_plot_box_hint(raw, consumed_top)
+
+    for k in raw:
+        if k not in consumed_top:
+            unparsed.append(str(k))
 
     types_present = {s.chart_type for s in series}
     if len(types_present) > 1:
@@ -690,6 +1058,7 @@ def load_meta(meta_path: str | Path) -> PlotMeta:
         x_axis=x_axis,
         y_axis=y_axis,
         series=series,
-        plot_box_hint=_parse_plot_box_hint(raw),
+        plot_box_hint=box_hint,
         raw=raw,
+        unparsed_keys=unparsed,
     )
