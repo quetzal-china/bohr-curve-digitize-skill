@@ -1,5 +1,9 @@
 # S05｜曲线图片的数据恢复与可编辑重绘 — 提交说明
 
+## 玻尔挑战赛成绩
+
+截至 2026 年 12 月 10 日 17:00（UTC+8），S05 排名 **第 2 / 19 名**。第 5 次提交（`153795`）终评 **66.70 分**，追平历史最高分，已用满 **5 / 5** 次提交机会。[本次成绩](https://play.bohrium.com/api/attempts/153795) · [官方榜单](https://play.bohrium.com/api/leaderboard?challenge_id=challenge-c429b75d)
+
 ## 好任务
 
 ### 适用对象与场景
