@@ -1022,8 +1022,9 @@ def _fit_ticks_to_peaks(
     strengths_arr = np.array([p[1] for p in filtered], dtype=np.float64)
 
     best: tuple[int, float, float, float, float, float] | None = None
-    min_span_frac = 0.38 if (is_categorical or (mode == "log10" and n == 2)) else 0.55
-    max_margin_frac = 0.32 if (is_categorical or (mode == "log10" and n == 2)) else 0.25
+    two_log_ticks = mode == "log10" and n == 2
+    min_span_frac = 0.38 if (is_categorical or two_log_ticks) else 0.55
+    max_margin_frac = 1.0 - min_span_frac if two_log_ticks else (0.32 if is_categorical else 0.25)
 
     for p0 in peaks_arr:
         for p1 in peaks_arr:
@@ -1176,7 +1177,14 @@ def _calibrate_single_axis(
             # Prefer higher match count, stronger major-tick strength, then lower RMS residual
             key_out = (fit_out[2], round(fit_out[4] / 0.08), -fit_out[3])
             key_in = (fit_in[2], round(fit_in[4] / 0.08), -fit_in[3])
-            if key_in > key_out:
+            inward_frame_corners = False
+            if mode == "log10" and len(valid_fit_ticks) == 2:
+                # The perpendicular frame spines can appear as two very strong
+                # inward marks. A separately detected outward pair is better evidence.
+                slope_in, intercept_in = fit_in[:2]
+                fitted_px = sorted((math.log10(t) - intercept_in) / slope_in for t in valid_fit_ticks)
+                inward_frame_corners = abs(fitted_px[0] - p_low) <= 2.0 and abs(fitted_px[1] - p_high) <= 2.0
+            if key_in > key_out and not inward_frame_corners:
                 best_fit, best_side, chosen_peaks = fit_in, "inward", [p[0] for p in in_peaks]
             else:
                 best_fit, best_side, chosen_peaks = fit_out, "outward", [p[0] for p in out_peaks]

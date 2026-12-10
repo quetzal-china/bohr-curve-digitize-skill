@@ -498,3 +498,19 @@ def test_height_ratio_interior_ticks_use_full_frame(
         if line.attrib["y1"] == line.attrib["y2"]
     ]
     assert sorted(horizontal_positions) == pytest.approx([0.25, 0.5, 0.75], abs=1e-4)
+
+
+def test_padded_log_ticks_are_not_replaced_by_inward_frame_corners() -> None:
+    from calibration import _calibrate_single_axis
+    from meta_parser import AxisSpec
+
+    axis = AxisSpec(name="Signal", mode="log10", ticks=[1.0, 10.0], limits=(1.0, 10.0))
+    outward = [(141.0, 0.62), (291.0, 0.61)]
+    inward = [(20.0, 1.0), *outward, (320.0, 1.0)]
+    calibrated, _ = _calibrate_single_axis(
+        axis, 320.0, 20.0, outward, inward, descending_px=True
+    )
+
+    assert calibrated.tick_side == "outward"
+    assert calibrated.px_to_val(141.0) == pytest.approx(10.0)
+    assert calibrated.px_to_val(291.0) == pytest.approx(1.0)
