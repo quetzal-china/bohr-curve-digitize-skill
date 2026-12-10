@@ -46,7 +46,7 @@
 ## 好效果
 
 ### 本地验证方案与实测结果
-由于赛题公开数据包 `public-manifest.json` 中 `resources` 为空（无公开示例图片与 `meta.json`），我们在本地构建了包含 **19 类带已知真值（Ground Truth）的对抗与常规合成测试集**（通过 `pytest` 自动化闭环评测），实测全部 **22/22 项测试 100% 通过（含零 `cv2` 阻断测试、Schema 变异单元测试与 `case.json`/缺省色标测试）**：
+由于赛题公开数据包 `public-manifest.json` 中 `resources` 为空（无公开示例图片与 `meta.json`），我们在本地构建了包含 **19 类带已知真值（Ground Truth）的对抗与常规合成测试集**（通过 `pytest` 自动化闭环评测），实测全部 **24/24 项测试 100% 通过（含零 `cv2` 阻断、Schema 变异、`case.json`/缺省色标，以及两项高度比例的内部刻度回归）**：
 
 | 测试案例 | 场景特征 | 系列完整率 | 数值误差（nRMSE / nMAE） | 相关系数 Pearson $r$ | SVG 合规校验 |
 |---|---|---:|---:|---:|---|
@@ -70,7 +70,21 @@
 | `18_touching_bars_and_lollipop_stem` | 单组 5 根全粘连同色柱（`width=1.0`）+ 5 根 `plt.stem` 圆形棒棒糖杆 | 10/10 棒 (100%) | nMAE_x `0.063% – 0.141%`, nMAE_y `0.122% – 0.268%` | `0.999998 – 0.999999` | ✅ `<image>=0`, `<text>` 齐全, 10 `<rect>` |
 | `19_percent_height_ratio_no_ticks` | 无刻度 `type: "percent"` 空标签/空单位高度比例轴（自动恢复 `[0, 100]`） | 2/2 (100%) | nRMSE `0.128% – 0.133%` | `0.999993 – 0.999994` | ✅ `<image>=0`, 无冲突数字刻度, 2 `<path>` |
 
+额外验证了只有内部刻度的高度比例轴（0.25 / 0.5 / 0.75 和 25% / 50% / 75%）。两个样例的 RMSE 均从框高的 11.65% 降至 0.065%。
+
 ### 已知局限与潜在失败边界
 1. **三条及以上完全同色曲线或仅靠标记区分的同色曲线**：同色双曲线（实线 vs 虚线/点线）已支持自动双轨分离；若存在 3 条以上同色曲线或两条完全同色且同为实线的曲线，引擎会发出重复坐标告警供运行时 AI 复核。
 2. **多值回折曲线与堆叠竖棒**：折线追踪默认单值函数 $y = f(x)$，对闭合回环（如磁滞回线）不适用；竖棒提取默认从共享基线（0 或底框）起算，尚未针对同列上下堆叠柱状图做独立分层。
 3. **极端低清扫描图或强倾斜拍照图**：若图像存在明显透视畸变、旋转歪斜或强烈彩色背景水印，自动水平/垂直脊线检测精度会下降，此时需先纠偏或由 AI 结合 `--diagnose` 通过 `--plot-box` 手动指定坐标框像素范围。
+
+### 复现实验
+
+先安装 NumPy、SciPy 和 Pillow。运行测试和示例还需要 Matplotlib 和 pytest。
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python -m pytest -v
+PYTHONDONTWRITEBYTECODE=1 python tools/pack_check.py
+PYTHONDONTWRITEBYTECODE=1 python examples/demo.py
+```
+
+示例将输入、重绘文件和核验叠图写入 `tests/out/demo/`。

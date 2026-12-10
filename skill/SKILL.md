@@ -19,6 +19,7 @@ This skill guides an AI agent to run a deterministic Python computer-vision and 
 - **Supported axes**:
   - X-axis: `linear` (numeric or categorical string labels on bar charts)
   - Y-axis: `linear`, `log10` (semi-log with dense minor ticks), or `height_ratio` (vertical coordinate expressed as a fraction/percentage of plot-box height).
+  - For `height_ratio` without explicit limits, the full frame spans 0–1 for fractions or 0–100 for percentages. Listed interior ticks remain inside those bounds.
 - **Dependencies**: Pure `numpy` + `scipy` + `PIL` (Pillow) only — **zero OpenCV (`cv2`) dependency**.
 - **Explicit non-goals**:
   - Recovered values are visual estimates from raster pixels, not lost original experimental measurement logs.

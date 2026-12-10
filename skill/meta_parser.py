@@ -786,9 +786,12 @@ def _parse_axis(
     # Fallback limits for height_ratio or from ticks
     if limits is None:
         if mode == "height_ratio":
-            if is_percent_cued and (not ticks or all(0.0 <= t <= 100.0 for t in ticks)):
-                limits = (100.0, 0.0) if is_reversed else (0.0, 100.0)
-            elif ticks and len(ticks) >= 2:
+            # Interior tick marks do not delimit the plotting frame. Values above
+            # one in the normal ratio range indicate percentage-point coordinates.
+            if all(0.0 <= t <= 100.0 for t in ticks):
+                upper = 100.0 if is_percent_cued or any(t > 1.0 for t in ticks) else 1.0
+                limits = (upper, 0.0) if is_reversed else (0.0, upper)
+            elif len(ticks) >= 2:
                 limits = (ticks[0], ticks[-1]) if ticks_decreasing else (min(ticks), max(ticks))
             else:
                 limits = (1.0, 0.0) if is_reversed else (0.0, 1.0)

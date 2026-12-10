@@ -435,3 +435,66 @@ def test_case_id_autodetect_and_omitted_color(tmp_path: Path) -> None:
     assert proc2.returncode == 0, f"STDOUT: {proc2.stdout}\nSTDERR: {proc2.stderr}"
     res2 = json.loads((out_override / "result.json").read_text(encoding="utf-8"))
     assert res2["case_id"] == "explicit-override-99"
+
+
+@pytest.mark.parametrize(
+    ("ticks", "scale"),
+    [([0.25, 0.5, 0.75], 1.0), (["25%", "50%", "75%"], 100.0)],
+    ids=["fraction", "percent-labels"],
+)
+def test_height_ratio_interior_ticks_use_full_frame(
+    tmp_path: Path, ticks: list[float] | list[str], scale: float
+) -> None:
+    from digitize import run_pipeline
+    from PIL import Image, ImageDraw
+
+    x = np.linspace(0, 1, 321)
+    fractions = 0.17 + 0.68 * np.sin(np.pi * x)
+    image = Image.new("RGB", (400, 260), "white")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((40, 20, 360, 220), outline="black")
+    for fraction in (0.25, 0.5, 0.75):
+        row = 220 - round(200 * fraction)
+        draw.line((35, row, 40, row), fill="black")
+    draw.line(
+        [(40 + round(320 * xv), 220 - round(200 * yv)) for xv, yv in zip(x, fractions)],
+        fill="#0072b2",
+        width=3,
+    )
+    image_path = tmp_path / "chart.png"
+    image.save(image_path)
+    meta_path = tmp_path / "meta.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "x_axis": {"type": "linear", "limits": [0, 1]},
+                "y_axis": {"type": "height_ratio", "ticks": ticks},
+                "series": [{"name": "Curve", "color": "#0072b2", "type": "line"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out = tmp_path / "out"
+    result = run_pipeline(image_path, meta_path, out)
+    _, curves = _load_csv_by_series(out / "data.csv")
+    xp, yp = curves["Curve"]
+    error = np.sqrt(np.mean((yp / scale - np.interp(xp, x, fractions)) ** 2))
+    print(f"frame-normalized RMSE={error:.6f}, Y={result['axes']['y']['box_min']}..{result['axes']['y']['box_max']}")
+    assert error < 0.01
+    assert result["axes"]["y"]["box_min"] == pytest.approx(0)
+    assert result["axes"]["y"]["box_max"] == pytest.approx(scale)
+    assert result["status"] == "ok"
+
+    ns = {"svg": "http://www.w3.org/2000/svg"}
+    root = ET.parse(out / "figure.svg").getroot()
+    frame = root.find(".//svg:clipPath[@id='plot-clip']/svg:rect", ns)
+    assert frame is not None
+    top, height = float(frame.attrib["y"]), float(frame.attrib["height"])
+    grid = root.findall("./svg:g[@id='grid']/svg:line", ns)
+    horizontal_positions = [
+        (float(line.attrib["y1"]) - top) / height
+        for line in grid
+        if line.attrib["y1"] == line.attrib["y2"]
+    ]
+    assert sorted(horizontal_positions) == pytest.approx([0.25, 0.5, 0.75], abs=1e-4)
